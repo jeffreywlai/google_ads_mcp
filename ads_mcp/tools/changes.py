@@ -15,12 +15,15 @@
 """Thin wrappers for change_status and change_event reporting views."""
 
 from collections.abc import Callable
+from concurrent import futures
 import contextlib
 from contextvars import ContextVar
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+import threading
 from typing import Annotated
 from typing import Any
 from typing import get_args
@@ -58,6 +61,8 @@ _CHANGE_STATUS_MAX_LOOKBACK_DAYS = 90
 _CHANGE_EVENT_MAX_LOOKBACK_DAYS = _history.CHANGE_EVENT_LOOKBACK_DAYS
 _CHANGE_HISTORY_RESULT_CAP = 10_000
 _DEFAULT_EXPORT_QUERY_BUDGET = 200
+# Google rate-limits each customer, and quota errors are never retried.
+_EXPORT_QUERY_WORKERS = 4
 _PREVIEW_CONVERGENCE_MAX_ATTEMPTS = 4
 _ACCOUNT_TODAY_OVERRIDE: ContextVar[tuple[date, str] | None] = ContextVar(
     "change_history_account_today",
@@ -1009,18 +1014,20 @@ def _collect_complete_change_rows(
   """Collects change rows into fragments while splitting capped windows."""
   with contextlib.ExitStack() as cleanup_stack:
     query_count = 0
+    query_count_lock = threading.Lock()
 
     def _query_window(
         window_start: datetime,
         window_end_exclusive: datetime,
     ) -> dict[str, Any]:
       nonlocal query_count
-      if query_count >= max_queries:
-        raise ToolError(
-            "Change-history query budget was exhausted before all planned "
-            "windows could be queried."
-        )
-      query_count += 1
+      with query_count_lock:
+        if query_count >= max_queries:
+          raise ToolError(
+              "Change-history query budget was exhausted before all planned "
+              "windows could be queried."
+          )
+        query_count += 1
       try:
         rows = run_gaql_query(
             query=query_builder(window_start, window_end_exclusive),
@@ -1042,7 +1049,18 @@ def _collect_complete_change_rows(
       }
 
     windows = initial_windows or [(start_datetime, end_datetime_exclusive)]
-    leaves = [_query_window(*window) for window in windows]
+    # Windows run oldest first. Reading the first one alone keeps a retention
+    # rejection to a single query and warms the client before the fan-out.
+    leaves = [_query_window(*windows[0])]
+    with futures.ThreadPoolExecutor(_EXPORT_QUERY_WORKERS) as pool:
+      # Workers need the caller's context to use its access token.
+      reads = [
+          pool.submit(copy_context().run, _query_window, *window)
+          for window in windows[1:]
+      ]
+      futures.wait(reads, return_when=futures.FIRST_EXCEPTION)
+      pool.shutdown(cancel_futures=True)
+    leaves.extend(read.result() for read in reads)
     while query_count + 2 <= max_queries:
       splittable = [
           (index, leaf)
