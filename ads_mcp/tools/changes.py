@@ -1060,7 +1060,12 @@ def _collect_complete_change_rows(
       ]
       futures.wait(reads, return_when=futures.FIRST_EXCEPTION)
       pool.shutdown(cancel_futures=True)
-    leaves.extend(read.result() for read in reads)
+    try:
+      leaves.extend(read.result() for read in reads)
+    except _ChangeHistoryQueryError as exc:
+      # Other reads may have started after the failing one was counted.
+      exc.queries_attempted = query_count
+      raise
     while query_count + 2 <= max_queries:
       splittable = [
           (index, leaf)

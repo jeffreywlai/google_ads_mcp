@@ -1730,10 +1730,13 @@ def test_collect_failure_stops_queued_windows_and_removes_files(tmp_path):
     with mock.patch(
         "ads_mcp.tools.changes.run_gaql_query", side_effect=_query
     ):
-      with pytest.raises(ToolError, match="RESOURCE_TEMPORARILY_EXHAUSTED"):
+      with pytest.raises(
+          ToolError, match="RESOURCE_TEMPORARILY_EXHAUSTED"
+      ) as raised:
         _collect_windows(windows)
 
   assert len(started) < len(windows)
+  assert raised.value.queries_attempted == len(started)
   assert not list(tmp_path.iterdir())
 
 
