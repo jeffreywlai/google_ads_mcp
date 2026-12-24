@@ -16,6 +16,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Sequence
 from concurrent import futures
@@ -33,6 +34,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import operator
 import os
 import re
 import sqlite3
@@ -70,7 +72,6 @@ from ads_mcp.tools import _history
 from ads_mcp.tools._gaql import gaql_quote_string as _gaql_quote_string
 from ads_mcp.tools._gaql import prepare_gaql_query
 from ads_mcp.tools._gaql import preprocess_gaql_query
-from ads_mcp.utils import MODULE_DIR
 from ads_mcp.utils import ROOT_DIR
 
 _ADS_CLIENTS: OrderedDict[str | None, GoogleAdsClient] = OrderedDict()
@@ -812,14 +813,7 @@ def _load_known_gaql_field_names() -> tuple[str, ...]:
   if _GAQL_FIELD_NAMES_CACHE is not None:
     return _GAQL_FIELD_NAMES_CACHE
 
-  fields_path = os.path.join(MODULE_DIR, "context", "fields.yaml")
-  try:
-    with open(fields_path, "r", encoding="utf-8") as f:
-      fields = yaml.safe_load(f) or {}
-  except FileNotFoundError:
-    _GAQL_FIELD_NAMES_CACHE = ()
-    return _GAQL_FIELD_NAMES_CACHE
-
+  fields = _gaql._load_field_metadata()  # pylint: disable=protected-access
   _GAQL_FIELD_NAMES_CACHE = tuple(sorted(fields))
   return _GAQL_FIELD_NAMES_CACHE
 
@@ -1427,18 +1421,68 @@ def _extract_gaql_field_value(row: Any, field_name: str) -> Any:
   return format_value(get_nested_attr(row, field_name))
 
 
+@functools.lru_cache(maxsize=256)
+def _native_columns(
+    row_descriptor: Any, paths: tuple[str, ...]
+) -> dict[str, tuple[Callable[[Any], Any], dict[int, str] | None]]:
+  """Maps scalar and enum columns to a protobuf getter and enum names.
+
+  Repeated, message, and presence-sensitive lift columns are left out because
+  they need _extract_gaql_field_value.
+  """
+  columns = {}
+  for path in paths:
+    if path.removeprefix("metrics.").startswith(_LIFT_METRIC_PREFIXES):
+      continue
+    message = row_descriptor
+    native_names = []
+    for name in path.split("."):
+      fields = message.fields_by_name if message else {}
+      # The SDK renames fields that shadow Python names, as in type_.
+      field = fields.get(name) or fields.get(f"{name}_")
+      if field is None or field.is_repeated:
+        break
+      native_names.append(field.name)
+      message = field.message_type
+    else:
+      if message is None:
+        columns[path] = (
+            operator.attrgetter(".".join(native_names)),
+            {value.number: value.name for value in field.enum_type.values}
+            if field.enum_type
+            else None,
+        )
+  return columns
+
+
+def _iter_batch_dicts(batch: Any) -> Iterator[dict[str, Any]]:
+  """Yields plain rows, reading scalars and enums without proto-plus."""
+  paths = tuple(batch.field_mask.paths)
+  native_rows = (
+      list(proto.Message.pb(batch).results)
+      if isinstance(batch, proto.Message)
+      else []
+  )
+  native = (
+      _native_columns(native_rows[0].DESCRIPTOR, paths) if native_rows else {}
+  )
+  rows = [] if native.keys() >= set(paths) else list(batch.results)
+
+  def read_column(path: str) -> Iterable[Any]:
+    if path not in native:
+      return (_extract_gaql_field_value(row, path) for row in rows)
+    getter, names = native[path]
+    values = map(getter, native_rows)
+    # Keep the number when Google returns an enum value newer than the SDK.
+    return (names.get(v, v) for v in values) if names else values
+
+  for values in zip(*map(read_column, paths)):
+    yield dict(zip(paths, values))
+
+
 def gaql_results_to_dicts(query_res: Any) -> list[dict[str, Any]]:
   """Converts a Google Ads search stream response into plain dict rows."""
-  output = []
-  for batch in query_res:
-    for row in batch.results:
-      output.append(
-          {
-              field_name: _extract_gaql_field_value(row, field_name)
-              for field_name in batch.field_mask.paths
-          }
-      )
-  return output
+  return [row for batch in query_res for row in _iter_batch_dicts(batch)]
 
 
 def _decode_page_token(
@@ -3171,11 +3215,7 @@ def _iter_gaql_query_attempt(
       customer_id=customer_id,
   )
   for batch in query_res:
-    for row in batch.results:
-      yield {
-          field_name: _extract_gaql_field_value(row, field_name)
-          for field_name in batch.field_mask.paths
-      }
+    yield from _iter_batch_dicts(batch)
 
 
 def _build_spooled_gaql_snapshot(
