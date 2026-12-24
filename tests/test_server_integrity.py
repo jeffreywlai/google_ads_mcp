@@ -1024,6 +1024,8 @@ class TestFastMcpConfiguration:
         in mcp_server.instructions
     )
     assert "do not treat change_event retention" in mcp_server.instructions
+    # Claude Code silently drops the rest, which once hid the unlock rule.
+    assert len(mcp_server.instructions) <= 2_048
 
   def test_public_tool_list_exposes_all_non_mutation_tools(self):
     public_tools = asyncio.run(mcp_server.list_tools())
