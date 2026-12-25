@@ -122,6 +122,8 @@ _ENUM_FILTER_PATTERN = re.compile(
 _ENUM_LITERAL_PATTERN = re.compile(
     r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)?"
 )
+# libyaml parses the checked-in metadata several times faster than pure Python.
+_YamlLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _FIELDS_METADATA_PATH = (
     Path(__file__).resolve().parents[1] / "context" / "fields.yaml"
 )
@@ -619,14 +621,8 @@ def _order_by_body_span(query: str) -> tuple[int, int] | None:
 @functools.lru_cache(maxsize=1)
 def _load_enum_field_values() -> dict[str, tuple[str, ...]]:
   """Loads field-level enum values from generated v25 field metadata."""
-  try:
-    with open(_FIELDS_METADATA_PATH, "r", encoding="utf-8") as fields_file:
-      fields = yaml.safe_load(fields_file) or {}
-  except FileNotFoundError:
-    return {}
-
   enum_fields = {}
-  for field_name, metadata in fields.items():
+  for field_name, metadata in _load_field_metadata().items():
     if not isinstance(metadata, dict) or metadata.get("data_type") != "ENUM":
       continue
     enum_values = metadata.get("enum_values")
@@ -647,7 +643,9 @@ def _load_segment_metric_compatibility() -> dict[str, frozenset[str]]:
         "r",
         encoding="utf-8",
     ) as compatibility_file:
-      compatibility_data = yaml.safe_load(compatibility_file) or {}
+      compatibility_data = (
+          yaml.load(compatibility_file, Loader=_YamlLoader) or {}
+      )
   except FileNotFoundError:
     return {}
 
@@ -828,7 +826,7 @@ def _load_resource_field_sets(
   resource_path = _VIEWS_METADATA_DIR / f"{resource_name}.yaml"
   try:
     with open(resource_path, "r", encoding="utf-8") as view_file:
-      view_metadata = yaml.safe_load(view_file) or {}
+      view_metadata = yaml.load(view_file, Loader=_YamlLoader) or {}
   except FileNotFoundError:
     return None
 
@@ -904,7 +902,7 @@ def _load_field_metadata() -> dict[str, dict[str, Any]]:
   """Loads canonical field names and types; absence is not invalidity."""
   try:
     with open(_FIELDS_METADATA_PATH, encoding="utf-8") as stream:
-      return yaml.safe_load(stream) or {}
+      return yaml.load(stream, Loader=_YamlLoader) or {}
   except FileNotFoundError:
     return {}
 
