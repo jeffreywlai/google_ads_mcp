@@ -27,9 +27,12 @@ import stat
 import tempfile
 import uuid
 
+from ads_mcp.tools import _gaql
 from ads_mcp.tools import api
 from fastmcp.exceptions import ToolError
 from google.ads.googleads.errors import GoogleAdsException
+from google.ads.googleads.v25.services.types.google_ads_service import GoogleAdsRow
+from google.ads.googleads.v25.services.types.google_ads_service import SearchGoogleAdsStreamResponse
 from google.api_core import exceptions as google_exceptions
 from google.protobuf.field_mask_pb2 import FieldMask
 import proto
@@ -231,6 +234,110 @@ def test_format_value():
   # Test with a simple type
   assert api.format_value("string") == "string"
   assert api.format_value(123) == 123
+
+
+def _search_response(paths, row_count):
+  """Returns a native-SDK response and its editable protobuf rows."""
+  response = SearchGoogleAdsStreamResponse()
+  native = SearchGoogleAdsStreamResponse.pb(response)
+  native.field_mask.paths.extend(paths)
+  return response, [native.results.add() for _ in range(row_count)]
+
+
+def _native_field(message, name):
+  """Finds a field, allowing for SDK renames such as type to type_."""
+  fields = message.DESCRIPTOR.fields_by_name
+  return fields.get(name) or fields[f"{name}_"]
+
+
+def _set_column(row, path):
+  """Sets one protobuf column; returns False for paths below a list."""
+  *parents, leaf = path.split(".")
+  for name in parents:
+    field = _native_field(row, name)
+    if field.is_repeated:
+      return False
+    row = getattr(row, field.name)
+  field = _native_field(row, leaf)
+  if field.is_repeated or field.message_type:
+    row.SetInParent()
+  elif field.enum_type:
+    setattr(row, field.name, field.enum_type.values[-1].number)
+  else:
+    samples = {int: 3, float: 1.5, str: "x", bytes: b"x", bool: True}
+    setattr(row, field.name, samples[type(field.default_value)])
+  return True
+
+
+def test_gaql_rows_keep_column_order_types_and_unset_defaults():
+  paths = [
+      "metrics.ctr",
+      "campaign.status",
+      "campaign.labels",
+      "campaign.id",
+      "campaign.name",
+      "ad_group_ad.ad.type",
+      "change_event.changed_fields",
+  ]
+  response, (row, _) = _search_response(paths, row_count=2)
+  row.metrics.ctr = 0.5
+  row.campaign.status = 2
+  row.campaign.labels.append("customers/1/labels/2")
+  row.campaign.id = 2**40
+  row.campaign.name = "Größe"
+  row.ad_group_ad.ad.type_ = 15
+  row.change_event.changed_fields.paths.append("campaign.status")
+
+  rows = api.gaql_results_to_dicts([SearchGoogleAdsStreamResponse(), response])
+
+  assert list(rows[0]) == paths
+  assert rows == [
+      {
+          "metrics.ctr": 0.5,
+          "campaign.status": "ENABLED",
+          "campaign.labels": ["customers/1/labels/2"],
+          "campaign.id": 2**40,
+          "campaign.name": "Größe",
+          "ad_group_ad.ad.type": "RESPONSIVE_SEARCH_AD",
+          "change_event.changed_fields": {"paths": ["campaign.status"]},
+      },
+      {
+          "metrics.ctr": 0.0,
+          "campaign.status": "UNSPECIFIED",
+          "campaign.labels": [],
+          "campaign.id": 0,
+          "campaign.name": "",
+          "ad_group_ad.ad.type": "UNSPECIFIED",
+          "change_event.changed_fields": {"paths": []},
+      },
+  ]
+
+
+def test_gaql_enum_value_newer_than_the_sdk_stays_numeric():
+  response, (row,) = _search_response(["campaign.status"], row_count=1)
+  row.campaign.status = 999
+  assert api.gaql_results_to_dicts([response]) == [{"campaign.status": 999}]
+
+
+def test_every_known_field_reads_the_same_as_through_proto_plus():
+  scratch = GoogleAdsRow.pb(GoogleAdsRow())
+  paths = [
+      path
+      for path in sorted(_gaql._load_field_metadata())
+      if _set_column(scratch, path)
+  ]
+  assert {"campaign.id", "campaign.status", "metrics.clicks"} <= set(paths)
+  for start in range(0, len(paths), 25):
+    chunk = paths[start : start + 25]
+    # Each row sets one column, so every column is read both set and unset.
+    response, native_rows = _search_response(chunk, row_count=len(chunk))
+    for native_row, path in zip(native_rows, chunk):
+      _set_column(native_row, path)
+    expected = [
+        {path: api._extract_gaql_field_value(row, path) for path in chunk}
+        for row in map(GoogleAdsRow.wrap, native_rows)
+    ]
+    assert repr(api.gaql_results_to_dicts([response])) == repr(expected)
 
 
 def _google_ads_exception(*messages):

@@ -14,11 +14,15 @@
 
 """Tests for changes.py."""
 
+from contextvars import ContextVar
 import csv
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
 import os
+import tempfile
+import threading
+import time
 from unittest import mock
 
 from ads_mcp.tools import api
@@ -1659,6 +1663,95 @@ def test_collect_complete_change_rows_preserves_rows_at_query_budget():
   )
 
 
+def _consecutive_days(day_count: int) -> list[tuple[datetime, datetime]]:
+  first = datetime(2026, 7, 1)
+  return [
+      (first + timedelta(days=index), first + timedelta(days=index + 1))
+      for index in range(day_count)
+  ]
+
+
+def _collect_windows(windows: list[tuple[datetime, datetime]]) -> dict:
+  return changes._collect_complete_change_rows(  # pylint: disable=protected-access
+      lambda start, _end: start.isoformat(),
+      CUSTOMER_ID,
+      windows[0][0],
+      windows[-1][1],
+      None,
+      max_queries=len(windows),
+      columns=["id"],
+      initial_windows=windows,
+  )
+
+
+def test_collect_reads_later_windows_in_parallel_as_the_caller(tmp_path):
+  workers = changes._EXPORT_QUERY_WORKERS  # pylint: disable=protected-access
+  windows = _consecutive_days(1 + workers)
+  caller = ContextVar("caller")
+  caller.set("signed-in user")
+  # Times out, failing the export, unless the later reads overlap.
+  overlap = threading.Barrier(workers, timeout=30)
+
+  def _query(query, **_kwargs):
+    if query != windows[0][0].isoformat():
+      overlap.wait()
+    return [{"id": f"{query} for {caller.get()}"}]
+
+  with mock.patch.object(tempfile, "tempdir", str(tmp_path)):
+    with mock.patch(
+        "ads_mcp.tools.changes.run_gaql_query", side_effect=_query
+    ):
+      result = _collect_windows(windows)
+
+  exported = []
+  for path in result["fragment_paths"]:
+    with open(path, newline="", encoding="utf-8") as fragment:
+      exported.extend(row["id"] for row in csv.DictReader(fragment))
+  assert exported == [
+      f"{start.isoformat()} for signed-in user" for start, _ in windows
+  ]
+  assert result["query_count"] == len(windows)
+  assert result["complete"] is True
+
+
+def test_collect_failure_stops_queued_windows_and_removes_files(tmp_path):
+  windows = _consecutive_days(40)
+  started = []
+
+  def _query(query, **_kwargs):
+    started.append(query)
+    if query == windows[1][0].isoformat():
+      raise ToolError("RESOURCE_TEMPORARILY_EXHAUSTED")
+    if query != windows[0][0].isoformat():
+      time.sleep(0.1)
+    return [{"id": query}]
+
+  with mock.patch.object(tempfile, "tempdir", str(tmp_path)):
+    with mock.patch(
+        "ads_mcp.tools.changes.run_gaql_query", side_effect=_query
+    ):
+      with pytest.raises(
+          ToolError, match="RESOURCE_TEMPORARILY_EXHAUSTED"
+      ) as raised:
+        _collect_windows(windows)
+
+  assert len(started) < len(windows)
+  assert raised.value.queries_attempted == len(started)
+  assert not list(tmp_path.iterdir())
+
+
+def test_collect_spends_one_query_when_the_oldest_window_expired():
+  with mock.patch(
+      "ads_mcp.tools.changes.run_gaql_query",
+      side_effect=ToolError("START_DATE_TOO_OLD"),
+  ) as mock_query:
+    with pytest.raises(ToolError, match="START_DATE_TOO_OLD") as raised:
+      _collect_windows(_consecutive_days(90))
+
+  mock_query.assert_called_once()
+  assert raised.value.queries_attempted == 1
+
+
 def test_export_change_history_csv_returns_files_and_complete_coverage():
   status_collection = {
       "fragment_paths": ["/tmp/status-fragment.csv"],
@@ -2393,7 +2486,11 @@ def test_event_recovery_reports_attempt_when_slice_expires():
   assert result["complete"] is True
 
 
-def test_late_status_retention_recovery_uses_only_remaining_query_budget():
+def test_late_status_retention_recovery_uses_only_remaining_query_budget(
+    monkeypatch,
+):
+  # The scripted responses below are matched to queries by call order.
+  monkeypatch.setattr(changes, "_EXPORT_QUERY_WORKERS", 1)
   first_day = date(2026, 7, 31)
   next_day = first_day + timedelta(days=1)
   account_days = iter([first_day, first_day, next_day])
