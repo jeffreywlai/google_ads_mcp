@@ -429,6 +429,30 @@ Add to your Gemini configuration:
 uv run -m ads_mcp.server
 ```
 
+#### Option D: Five-Tool Server (trial)
+
+A smaller stdio server that covers the API with five tools instead of the
+full list above. It stays near 10 MB until its first call.
+
+| Tool | What it does |
+|---|---|
+| `gaql` | Runs GAQL queries and, optionally, SQL over their rows |
+| `describe` | Looks up fields, enum values and request shapes offline |
+| `call` | Runs other API methods, such as keyword ideas |
+| `mutate` | Has Google check a change without applying it |
+| `apply` | Makes a change that was checked |
+
+```bash
+claude mcp add --transport stdio GoogleAds \
+  --env GOOGLE_ADS_CREDENTIALS=PATH_TO_YAML \
+  -- pipx run --spec git+https://github.com/jeffreywlai/google_ads_mcp.git run-mcp-server-compact
+```
+
+In an existing setup, replace `ads_mcp.stdio` with `ads_mcp.compact`, or
+`run-mcp-server` with `run-mcp-server-compact`. Results and CSV files last
+until the session ends. Uploading local videos to YouTube still needs the full
+server.
+
 #### Hosted Auth / Transport Options
 
 Use `run-mcp-server-http` to launch the streamable-HTTP server. The
@@ -608,6 +632,7 @@ google_ads_mcp/
 ├── ads_mcp/
 │   ├── server.py              # Server entry point (Gemini / SSE)
 │   ├── stdio.py               # Server entry point (Claude Code / stdio)
+│   ├── compact/               # Five-tool stdio server (trial)
 │   ├── coordinator.py         # Shared FastMCP instance + search/visibility config
 │   ├── tooling.py             # Shared tool decorators and annotations
 │   ├── utils.py               # Shared utility constants

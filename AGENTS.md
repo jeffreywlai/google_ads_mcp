@@ -37,6 +37,10 @@ Do not claim deployment readiness without a green locked install and checks.
   installed service schemas. Validate requests before creating a client.
 - ads_mcp/tools/api.py owns account-scoped clients, centralized errors,
   paging, exports and bounded exact-result delivery.
+- ads_mcp/compact is the opt-in five-tool stdio server. server.py and
+  definitions.py import only the standard library, so unused sessions stay
+  small; the SDK loads on the first call. Writes are sent only by apply.
+  It shares api.py, _gaql.py and _service.py with the full server.
 - ads_mcp/context contains generated field/view compatibility metadata.
   Regenerate after changing views.yaml, API version or MCP package version.
   Commit successful markers and .views-manifest only after all fetches pass.
