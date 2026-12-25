@@ -1918,6 +1918,27 @@ def _resolve_intent(query: str) -> RoutingDecision:
         ),
     )
 
+  tokens = features.token_set
+  video = bool(tokens & {"video", "videos", "youtube", "mp4"})
+  upload = bool(tokens & {"upload", "uploads", "uploading"})
+  # Change history holds no upload records, so this precedes it. Any other
+  # change or action means the upload is only context for that request.
+  if (
+      video
+      and upload
+      and (features.explicit_history or features.retrospective_action)
+      and not features.has_change_noun
+      and not tokens & (_GENERIC_MUTATION_ACTIONS - {"upload"})
+  ):
+    artifact = (
+        features.artifact_requested or features.exhaustive
+    ) and not features.local_write_negated
+    return RoutingDecision(
+        target="export_gaql_csv" if artifact else "execute_gaql",
+        exclude_remote_mutations=True,
+        reason="video_upload_record_history",
+    )
+
   if features.retrospective_action:
     if features.metric_subject and not features.configuration_subject:
       return RoutingDecision(
@@ -1962,19 +1983,6 @@ def _resolve_intent(query: str) -> RoutingDecision:
         reason="mutation",
     )
 
-  tokens = features.token_set
-  video = bool(tokens & {"video", "videos", "youtube", "mp4"})
-  upload = bool(tokens & {"upload", "uploads", "uploading"})
-  if features.explicit_history and video and upload:
-    artifact = (
-        features.artifact_requested or features.exhaustive
-    ) and not features.local_write_negated
-    return RoutingDecision(
-        target="export_gaql_csv" if artifact else "execute_gaql",
-        exclude_remote_mutations=True,
-        reason="video_upload_record_history",
-    )
-
   asset_groups = bool(tokens & {"assetgroup", "assetgroups"}) or (
       "asset" in tokens and bool(tokens & {"group", "groups"})
   )
@@ -2002,7 +2010,8 @@ def _resolve_intent(query: str) -> RoutingDecision:
     ):
       return RoutingDecision(
           target=ROUTE_CATALOG["asset_group_assets"],
-          exclude_remote_mutations=True,
+          # An unrecognized verb may be a write, so only a clear read hides.
+          exclude_remote_mutations=features.read_cue,
           reason="asset_group_asset_links",
       )
     creation_target = _creation_target(features.tokens)
@@ -2054,10 +2063,11 @@ def _resolve_intent(query: str) -> RoutingDecision:
         asset_groups
         and (features.performance_requested or features.metric_subject)
         and not tokens & (_CREATION_ACTIONS | _ASSET_GROUP_COPY_ACTIONS)
+        and not _requested_mutation_action(features.tokens)
     ):
       return RoutingDecision(
           target="get_asset_group_performance",
-          exclude_remote_mutations=True,
+          exclude_remote_mutations=features.read_cue,
           reason="asset_group_performance",
       )
     upload_action = _requested_upload_action(features.tokens)
@@ -2240,7 +2250,7 @@ def _resolve_intent(query: str) -> RoutingDecision:
     return RoutingDecision(
         target=target,
         excluded_tools=_CHANGE_HISTORY_TOOLS,
-        exclude_remote_mutations=True,
+        exclude_remote_mutations=not _requested_change_action(features.tokens),
         reason="metric_change",
     )
 

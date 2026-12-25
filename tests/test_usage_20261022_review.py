@@ -51,6 +51,22 @@ _REVIEW_CASES = [
     ),
     ("YouTube video upload history", "execute_gaql", "read"),
     ("export YouTube video upload history", "export_gaql_csv", "write"),
+    ("when did we upload the YouTube video", "execute_gaql", "read"),
+    (
+        "export the history of YouTube videos we did upload",
+        "export_gaql_csv",
+        "write",
+    ),
+    (
+        "campaign change history since the YouTube video upload",
+        "get_change_history_extended",
+        "read",
+    ),
+    (
+        "did we pause the campaign after the YouTube video upload",
+        "get_change_history_extended",
+        "read",
+    ),
     (
         "copy the asset group with audience signals to another campaign",
         "mutate_ads_resources",
@@ -560,9 +576,20 @@ def test_prospective_exports_do_not_offer_past_records_or_mutations(query):
             "set the name for campaign 123 to Spring Sale and export results",
             None,
         ),
+        (
+            "update asset group URL options based on last week performance",
+            "update_asset_group_url_options",
+        ),
+        ("pause asset group 123 and export results", "mutate_ads_resources"),
+        ("rename asset group 123 based on performance", None),
+        ("replace asset 9 in asset group 123", None),
+        (
+            "change campaign labels based on last week performance",
+            "manage_campaign_labels",
+        ),
     ],
 )
-def test_current_write_with_export_preserves_unlocked_fallback(
+def test_current_write_with_read_context_preserves_unlocked_fallback(
     query, expected
 ):
   decision = resolve_intent(query)
