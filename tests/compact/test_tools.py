@@ -204,6 +204,39 @@ def test_old_change_events_are_explained(service, dates, read, note):
 
 
 @pytest.mark.parametrize(
+    "query,is_noted",
+    [
+        (
+            "SELECT change_status.resource_type FROM change_status WHERE"
+            " change_status.last_change_date_time DURING LAST_14_DAYS LIMIT 2",
+            True,
+        ),
+        (
+            "SELECT change_status.resource_type FROM change_status WHERE"
+            " change_status.last_change_date_time DURING LAST_14_DAYS LIMIT 3",
+            False,
+        ),
+        (
+            "SELECT change_event.user_email FROM change_event WHERE"
+            " change_event.change_date_time BETWEEN '2026-03-01' AND"
+            " '2026-03-10' LIMIT 2",
+            True,
+        ),
+        (f"{_QUERY} LIMIT 2", False),
+    ],
+)
+def test_a_capped_change_history_says_so(service, query, is_noted):
+  del service
+  with mock.patch.object(
+      api,
+      "get_account_calendar",
+      return_value=(datetime.date(2026, 3, 11), "America/New_York"),
+  ):
+    text = _ok("gaql", customer_id="1", query=query)
+  assert ("probably incomplete" in text) is is_noted
+
+
+@pytest.mark.parametrize(
     "arguments,expected",
     [
         ({}, "Pass query, sql, or both"),
@@ -382,17 +415,29 @@ def test_every_rejected_upload_row_is_readable(service):
   assert "Click too old" in text and "Unknown click ID" in text
 
 
-def test_call_validates_a_write_when_google_can(service):
+@pytest.mark.parametrize(
+    "method,attribute,request_fields",
+    [
+        (
+            "ConversionUploadService.UploadClickConversions",
+            "upload_click_conversions",
+            {"conversions": [{"gclid": "a"}], "partial_failure": True},
+        ),
+        (
+            "SmartCampaignSettingService.GeneratePMaxDraftCampaign",
+            "generate_p_max_draft_campaign",
+            {"resource_name": "customers/123/smartCampaignSettings/1"},
+        ),
+    ],
+)
+def test_call_validates_a_write_when_google_can(
+    service, method, attribute, request_fields
+):
   validated = []
-  service.upload_click_conversions.side_effect = lambda request: (
+  getattr(service, attribute).side_effect = lambda request: (
       validated.append(request.validate_only) or MutateGoogleAdsResponse()
   )
-  text = _ok(
-      "call",
-      customer_id="123",
-      method="ConversionUploadService.UploadClickConversions",
-      request={"conversions": [{"gclid": "a"}], "partial_failure": True},
-  )
+  text = _ok("call", customer_id="123", method=method, request=request_fields)
   assert validated == [True]
   _ok("apply", token=_token(text))
   assert validated == [True, False]

@@ -29,6 +29,7 @@ _QUERY_WORKERS = 4
 _TOKEN_SECONDS = 30 * 60
 _SUMMARY_OPERATIONS = 20
 _SUMMARY_CHARS = 300
+_LIMIT = re.compile(r"\bLIMIT\s+(\d+)", re.I)
 
 # Shared validation messages name tools that only the full server has.
 _HINTS = (
@@ -48,6 +49,15 @@ _HINTS = (
     ),
     (r"aggregate the result client-side", "aggregate them with sql"),
 )
+
+
+def _is_cut_short(query: str, row_count: int) -> bool:
+  """Returns whether a change history filled the LIMIT Google makes it set."""
+  resource = _gaql._query_from_resource(query)  # pylint: disable=protected-access
+  if resource not in ("change_event", "change_status"):
+    return False
+  limit = _LIMIT.search(_gaql._query_without_string_literals(query))  # pylint: disable=protected-access
+  return limit is not None and row_count >= int(limit[1])
 
 
 def _fetch(
@@ -94,10 +104,11 @@ def _fetch(
         else "change_event only keeps 30 days, and the requested dates are"
         " older. Nothing was read. change_status keeps 90 days."
     )
-  if result.row_count >= metadata.get("query_result_limit", float("inf")):
+  if _is_cut_short(query, result.row_count):
     notes.append(
-        "The LIMIT was reached, so more events may exist. Split the date"
-        " range to read them."
+        "The LIMIT was reached, so this history is probably incomplete. Google"
+        " returns at most 10,000 rows per query. Pass a list of queries with"
+        " shorter date ranges to read the rest."
     )
   return result, notes
 

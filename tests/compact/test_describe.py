@@ -61,6 +61,14 @@ def test_every_listed_method_exists_on_its_client():
     assert callable(getattr(getattr(module, f"{service}Client"), attribute))
 
 
+def test_methods_google_can_validate_are_never_sent_at_once():
+  """A validate_only field means that the method changes something."""
+  for method in native.all_available_methods():
+    _, _, request_type = native.resolve_method(method)
+    if "validate_only" in request_type.pb().DESCRIPTOR.fields_by_name:
+      assert method in native.WRITE_METHODS
+
+
 def test_the_mutate_example_is_a_valid_operation():
   description = next(
       tool["description"]

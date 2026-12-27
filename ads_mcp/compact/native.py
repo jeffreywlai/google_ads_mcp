@@ -18,9 +18,12 @@ from ads_mcp.api_version import API_VERSION
 
 _READ_METHOD = re.compile(r"(Fetch|Generate|Get|List|Search|Suggest)[A-Z]")
 # Resource changes go through mutate. What is left out beyond that is account
-# administration, such as user access, billing and account creation.
+# administration, such as user access, billing and account creation. Three
+# Generate methods belong here because they create something: a saved report, a
+# link that others can open, and a draft campaign.
 WRITE_METHODS = frozenset(
     {
+        "AudienceInsightsService.GenerateInsightsFinderReport",
         "CampaignGoalConfigService.MutateCampaignGoalConfigs",
         "ConversionUploadService.UploadCallConversions",
         "ConversionUploadService.UploadClickConversions",
@@ -30,6 +33,8 @@ WRITE_METHODS = frozenset(
         "RecommendationService.ApplyRecommendation",
         "RecommendationService.DismissRecommendation",
         "RecommendationSubscriptionService.MutateRecommendationSubscription",
+        "ShareablePreviewService.GenerateShareablePreviews",
+        "SmartCampaignSettingService.GeneratePMaxDraftCampaign",
     }
 )
 _TYPE_PACKAGES = ("resources", "common", "enums", "services.types")
