@@ -431,16 +431,20 @@ uv run -m ads_mcp.server
 
 #### Option D: Five-Tool Server (trial)
 
-A smaller stdio server that covers the API with five tools instead of the
-full list above. It stays near 10 MB until its first call.
+The same features behind five tools instead of the full list above. It stays
+near 11 MB until its first call.
 
 | Tool | What it does |
 |---|---|
 | `gaql` | Runs GAQL queries and, optionally, SQL over their rows |
-| `describe` | Looks up fields, enum values and request shapes offline |
-| `call` | Runs other API methods, such as keyword ideas |
+| `describe` | Looks up fields and request shapes, and finds a tool from a few words |
+| `call` | Runs any tool listed above by its name, or another API method |
 | `mutate` | Has Google check a change without applying it |
-| `apply` | Makes a change that was checked |
+| `apply` | Makes a change that `mutate` or `call` prepared |
+
+Only `apply` changes the account or replaces a file. Its argument is a line
+that says what would change, so an approval prompt for `apply` shows it. There
+is nothing to unlock. You can allow the other four without being asked.
 
 ```bash
 claude mcp add --transport stdio GoogleAds \
@@ -449,9 +453,11 @@ claude mcp add --transport stdio GoogleAds \
 ```
 
 In an existing setup, replace `ads_mcp.stdio` with `ads_mcp.compact`, or
-`run-mcp-server` with `run-mcp-server-compact`. Results and CSV files last
-until the session ends. Uploading local videos to YouTube still needs the full
-server.
+`run-mcp-server` with `run-mcp-server-compact`. Named results such as `r1` last
+until the session ends; CSV files stay. For HTTP, use
+`run-mcp-server-compact-http`, which takes the same options as
+`run-mcp-server-http` below and keeps the results and prepared changes of each
+client apart.
 
 #### Hosted Auth / Transport Options
 
@@ -632,7 +638,7 @@ google_ads_mcp/
 ├── ads_mcp/
 │   ├── server.py              # Server entry point (Gemini / SSE)
 │   ├── stdio.py               # Server entry point (Claude Code / stdio)
-│   ├── compact/               # Five-tool stdio server (trial)
+│   ├── compact/               # Five-tool server for stdio and HTTP (trial)
 │   ├── coordinator.py         # Shared FastMCP instance + search/visibility config
 │   ├── tooling.py             # Shared tool decorators and annotations
 │   ├── utils.py               # Shared utility constants

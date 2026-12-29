@@ -1,16 +1,19 @@
 """Stdio loop of the five-tool server.
 
-Most sessions start this server and never use it. The loop therefore needs only
-the standard library, and the Google Ads SDK loads on the first tool call.
+Most sessions start this server and never use it. The loop therefore answers
+what a client asks at the start from plain data. The Google Ads SDK loads on
+the first tool call.
 """
 
 from collections.abc import Callable
 from collections.abc import Iterable
+import functools
 import json
 import os
 import signal
 import sys
 import threading
+import traceback
 from typing import Any
 
 from ads_mcp.api_version import API_RELEASE
@@ -20,14 +23,52 @@ from ads_mcp.compact import definitions
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _PARSE_ERROR = -32700
 _METHOD_NOT_FOUND = -32601
+_INTERNAL_ERROR = -32603
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+# These can take long, so they must not hold up other messages.
+_SLOW_METHODS = ("tools/call", "resources/read")
+_LOADING = threading.Lock()
+
+# pylint: disable=import-outside-toplevel
+
+
+@functools.cache
+def _load() -> Any:
+  """Loads the Google Ads SDK and the tools, set up like the full server."""
+  from ads_mcp import diagnostics
+  from ads_mcp.compact import app
+  from ads_mcp.compact import tools
+  from ads_mcp.scripts import generate_views
+
+  generate_views.refresh_view_docs_for_startup()
+  session = tools.Session()
+  server = app.build(lambda: session)
+  diagnostics.enable_diagnostics(server, "stdio")
+  return server
+
+
+def _server() -> Any:
+  with _LOADING:
+    return _load()
 
 
 def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-  from ads_mcp.compact import tools  # pylint: disable=import-outside-toplevel
+  import asyncio
 
-  text, is_error = tools.run(name, arguments)
-  return {"content": [{"type": "text", "text": text}], "isError": is_error}
+  result = asyncio.run(_server().call_tool(name, arguments))
+  return {
+      "content": [
+          {"type": "text", "text": block.text} for block in result.content
+      ],
+      "isError": result.is_error,
+  }
+
+
+def _read_resource(uri: str) -> dict[str, Any]:
+  import asyncio
+
+  result = asyncio.run(_server().read_resource(uri)).to_mcp_result(uri)
+  return result.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _result(method: str, params: dict[str, Any]) -> dict[str, Any] | None:
@@ -38,7 +79,7 @@ def _result(method: str, params: dict[str, Any]) -> dict[str, Any] | None:
         "protocolVersion": requested
         if requested in PROTOCOL_VERSIONS
         else PROTOCOL_VERSIONS[0],
-        "capabilities": {"tools": {}},
+        "capabilities": {"tools": {}, "resources": {}},
         "serverInfo": {"name": "Google Ads API", "version": API_RELEASE},
         "instructions": definitions.INSTRUCTIONS,
     }
@@ -46,6 +87,12 @@ def _result(method: str, params: dict[str, Any]) -> dict[str, Any] | None:
     return {"tools": definitions.TOOLS}
   if method == "tools/call":
     return _call_tool(params["name"], params.get("arguments") or {})
+  if method == "resources/list":
+    return {"resources": definitions.RESOURCES}
+  if method == "resources/templates/list":
+    return {"resourceTemplates": definitions.RESOURCE_TEMPLATES}
+  if method == "resources/read":
+    return _read_resource(params["uri"])
   if method == "ping":
     return {}
   return None
@@ -62,14 +109,22 @@ def serve(lines: Iterable[bytes], write: Callable[[str], None]) -> None:
       write(text + "\n")
 
   def answer(request: dict[str, Any]) -> None:
-    result = _result(request["method"], request.get("params") or {})
+    try:
+      result = _result(request["method"], request.get("params") or {})
+      reply = {"result": result}
+      if result is None:
+        reply = {
+            "error": {"code": _METHOD_NOT_FOUND, "message": "Method not found"}
+        }
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      # The client waits for an answer, so a failure must still produce one.
+      traceback.print_exc()
+      message = f"{type(exc).__name__}: {exc}"
+      reply = {"error": {"code": _INTERNAL_ERROR, "message": message}}
     if request["id"] in cancelled:
       cancelled.discard(request["id"])
-    elif result is None:
-      error = {"code": _METHOD_NOT_FOUND, "message": "Method not found"}
-      send({"id": request["id"], "error": error})
     else:
-      send({"id": request["id"], "result": result})
+      send({"id": request["id"], **reply})
 
   for line in lines:
     if not line.strip():
@@ -84,7 +139,7 @@ def serve(lines: Iterable[bytes], write: Callable[[str], None]) -> None:
       cancelled.add(message["params"]["requestId"])
     elif "id" not in message or "method" not in message:
       continue
-    elif message["method"] == "tools/call":
+    elif message["method"] in _SLOW_METHODS:
       # Daemon threads let the process exit while a long read is running.
       threading.Thread(target=answer, args=(message,), daemon=True).start()
     else:
@@ -107,6 +162,9 @@ def _stop(*_: Any) -> None:
 
 def main() -> None:
   """Runs the server on stdin and stdout."""
+  import dotenv
+
+  dotenv.load_dotenv()
   output = sys.stdout
   # A stray print from a library would corrupt the protocol stream.
   sys.stdout = sys.stderr
@@ -117,5 +175,7 @@ def main() -> None:
 
   for signal_number in _STOP_SIGNALS:
     signal.signal(signal_number, _stop)
+  if os.getenv("GOOGLE_ADS_MCP_DIAGNOSTICS") == "1":
+    _server()  # Records of a connection problem begin with the start.
   serve(sys.stdin.buffer, write)
   _stop()

@@ -25,6 +25,7 @@ from ads_mcp.scripts.generate_views import refresh_view_docs_for_startup
 
 import dotenv
 import fastmcp
+from fastmcp import FastMCP
 from fastmcp.server.auth.redirect_validation import DEFAULT_LOCALHOST_PATTERNS
 from fastmcp.server.auth.providers.google import GoogleProvider
 from fastmcp.server.auth.providers.google import GoogleTokenVerifier
@@ -135,17 +136,17 @@ def _get_positive_int_env(
   return parsed_value
 
 
-def _ensure_ping_middleware() -> None:
+def _ensure_ping_middleware(server: FastMCP) -> None:
   """Adds a single PingMiddleware instance for streamable-http sessions."""
   interval_ms = _get_positive_int_env(
       "FASTMCP_SERVER_PING_INTERVAL_MS", default=30000
   )
-  for middleware in mcp_server.middleware:
+  for middleware in server.middleware:
     if isinstance(middleware, PingMiddleware):
       middleware.interval_ms = interval_ms
       return
 
-  mcp_server.add_middleware(PingMiddleware(interval_ms=interval_ms))
+  server.add_middleware(PingMiddleware(interval_ms=interval_ms))
 
 
 def _get_retry_interval_ms() -> int | None:
@@ -153,10 +154,10 @@ def _get_retry_interval_ms() -> int | None:
   return _get_positive_int_env("FASTMCP_STREAMABLE_HTTP_RETRY_INTERVAL_MS")
 
 
-def _build_streamable_http_app():
+def _build_streamable_http_app(server: FastMCP):
   """Builds a resumable streamable-http app with compact defaults."""
-  _ensure_ping_middleware()
-  return mcp_server.http_app(
+  _ensure_ping_middleware(server)
+  return server.http_app(
       transport="streamable-http",
       event_store=EventStore(),
       retry_interval=_get_retry_interval_ms(),
@@ -177,15 +178,20 @@ def _serve_streamable_http_app(app) -> None:
   uvicorn.Server(config).run()
 
 
-def main():
-  """Initializes and runs the MCP server."""
-  enable_diagnostics(mcp_server, "streamable-http")
+def run(server: FastMCP) -> None:
+  """Initializes a server and serves it over streamable HTTP."""
+  enable_diagnostics(server, "streamable-http")
   refresh_view_docs_for_startup()  # Check and update docs resource
   api.get_ads_client()  # Check Google Ads credentials
-  mcp_server.auth = _build_auth_provider()
+  server.auth = _build_auth_provider()
   print("mcp server starting...")
-  app = _build_streamable_http_app()
+  app = _build_streamable_http_app(server)
   _serve_streamable_http_app(app)
+
+
+def main():
+  """Initializes and runs the MCP server."""
+  run(mcp_server)
 
 
 if __name__ == "__main__":

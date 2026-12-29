@@ -1,4 +1,4 @@
-"""What clients and models see. Plain data, so listing tools loads no SDK."""
+"""What clients and models see. Plain data, so listing it loads no SDK."""
 
 # Claude Code drops everything past 2,048 characters.
 INSTRUCTIONS = """\
@@ -6,11 +6,16 @@ Google Ads API v25 through five tools.
 
 - gaql reads anything GAQL can. Pass `sql` in the same call to total, rank, \
 bucket or join the rows, instead of exporting them and writing a script.
-- describe looks up field names, enum values and request shapes, offline.
-- call runs other API methods: keyword ideas, search volumes, forecasts, \
-audience insights, recommendations, conversion uploads.
+- describe looks up field names, enum values and request shapes, offline. \
+Given a few words, it finds a ready-made tool.
+- call runs those ready-made tools, about 140, and other API methods, such as \
+keyword ideas, search volumes, forecasts and conversion uploads.
 - mutate checks a change with Google without applying it. apply then makes \
 that exact change; show the user what was checked first.
+
+Use gaql for reporting. Look for a ready-made tool when queries alone will \
+not do: complete change history, comparing periods, campaign settings with \
+their goals, uploading a local video to YouTube, copying audiences.
 
 Facts that save a failed query:
 - *_micros fields are millionths of the account currency.
@@ -19,7 +24,8 @@ GROUP BY or functions.
 - Impression share and other ratios cannot be summed or averaged across rows. \
 Query them at the level you report.
 - change_event covers 30 days and needs a change_date_time range and LIMIT \
-(at most 10000). change_status covers 90 days with less detail.
+(at most 10000). change_status covers 90 days with less detail. \
+export_change_history_csv reads both completely.
 - Performance Max has no keywords; use campaign_search_term_view or \
 asset_group views.
 - Conversions for recent days keep growing for as long as the conversion \
@@ -97,11 +103,12 @@ the part you need.""",
                 "description": "SQLite SELECT over t, t1, t2, ... or r1, ...",
             },
             "csv": {
-                "type": "boolean",
+                "anyOf": [{"type": "boolean"}, {"type": "string"}],
                 "description": (
-                    "Also write the complete final result to a CSV file and"
-                    " return its path, for work SQL cannot do. The file is"
-                    " deleted when the session ends; copy it to keep it."
+                    "Also save the complete final result as a CSV file and"
+                    " return its path. true creates a file in the temp folder."
+                    " A path creates that file; it must be in the temp folder"
+                    " or in GOOGLE_ADS_MCP_EXPORT_DIR."
                 ),
             },
             "login_customer_id": _LOGIN_CUSTOMER_ID,
@@ -112,7 +119,10 @@ the part you need.""",
     _tool(
         "describe",
         """\
-Look up Google Ads names offline. Each entry in names can be:
+Look up Google Ads names and ready-made tools offline. Each entry in names \
+can be:
+- a few words, such as "compare two periods": the ready-made tools that fit
+- a ready-made tool, such as get_campaign_settings: its arguments
 - a GAQL resource, such as campaign: its fields, segments and metrics
 - a GAQL field, such as segments.device: type, enum values, where it works
 - a pattern, such as segments.product_% or %budget%: the matching fields
@@ -120,7 +130,7 @@ Look up Google Ads names offline. Each entry in names can be:
 - a service or method for call, such as KeywordPlanIdeaService or \
 KeywordPlanIdeaService.GenerateKeywordIdeas
 - an API type, such as Campaign or MaximizeConversionValue: its JSON fields
-Leave names out to list every resource, operation and service.""",
+Leave names out to list every tool, resource, operation and method.""",
         {"names": {"type": "array", "items": {"type": "string"}}},
         [],
         True,
@@ -128,36 +138,45 @@ Leave names out to list every resource, operation and service.""",
     _tool(
         "call",
         """\
-Call a Google Ads method that is not a GAQL query or a resource change, for \
+Run a ready-made tool by its name, for example export_change_history_csv, \
+compare_performance_periods, get_campaign_settings, \
+list_campaign_simulations or upload_youtube_video. Use describe to find \
+others and their arguments. When a reply names another tool to call next, \
+pass that name here.
+
+Or run a Google Ads method that is not a GAQL query or a resource change, for \
 example KeywordPlanIdeaService.GenerateKeywordIdeas, \
 KeywordPlanIdeaService.GenerateKeywordHistoricalMetrics, \
 GeoTargetConstantService.SuggestGeoTargetConstants or \
 CustomerService.ListAccessibleCustomers. Use describe for the request fields. \
-A list in the response becomes a table that gaql's sql can query. Methods \
-that change something are only checked here and return a token for apply.""",
+A list in the response becomes a table that gaql's sql can query.
+
+Anything that changes the account or replaces a file is only checked here, \
+and returns a line for apply.""",
         {
             "method": {
                 "type": "string",
-                "description": "Service.Method",
+                "description": "Name of a ready-made tool, or Service.Method",
             },
             "request": {
                 "type": "object",
                 "description": (
-                    "Native request as JSON. customer_id is filled in."
+                    "Arguments of the tool, or the native request, as JSON."
+                    " customer_id is filled in."
                 ),
             },
             "customer_id": _CUSTOMER_ID,
             "login_customer_id": _LOGIN_CUSTOMER_ID,
         },
-        ["method", "request"],
+        ["method"],
         True,
     ),
     _tool(
         "mutate",
         """\
-Check resource changes with Google without applying them. Returns a token; \
-nothing changes until apply is called with it. All operations succeed or fail \
-together. Each one is a native MutateOperation, for example:
+Check resource changes with Google without applying them. Returns a line for \
+apply; nothing changes until apply is called with it. Each operation is a \
+native MutateOperation, for example:
 {"campaign_operation": {"update": {"resource_name": \
 "customers/123/campaigns/456", "status": "PAUSED"}, "update_mask": "status"}}
 Updates need update_mask. Use negative IDs in resource names to refer to \
@@ -165,6 +184,13 @@ something created earlier in the same list. Use describe for the fields.""",
         {
             "customer_id": _CUSTOMER_ID,
             "operations": {"type": "array", "items": {"type": "object"}},
+            "partial_failure": {
+                "type": "boolean",
+                "description": (
+                    "Apply the valid operations even if others are rejected."
+                    " By default, all succeed or fail together."
+                ),
+            },
             "login_customer_id": _LOGIN_CUSTOMER_ID,
         },
         ["customer_id", "operations"],
@@ -173,10 +199,55 @@ something created earlier in the same list. Use describe for the fields.""",
     _tool(
         "apply",
         """\
-Make a change that mutate or call has already checked. This changes the live \
-account. A token works once and expires after 30 minutes.""",
-        {"token": {"type": "string"}},
-        ["token"],
+Make a change that mutate or call returned a line for. This changes the live \
+account. Each line works once and expires after 30 minutes.""",
+        {
+            "change": {
+                "type": "string",
+                "description": "The whole line, copied exactly.",
+            }
+        },
+        ["change"],
         False,
     ),
+]
+
+RESOURCES = [
+    {
+        "name": "get_gaql_doc_resource",
+        "uri": "resource://Google_Ads_Query_Language",
+        "description": "Get Google Ads Query Language (GAQL) guides.",
+        "mimeType": "text/plain",
+    },
+    {
+        "name": "get_reporting_doc",
+        "uri": "resource://Google_Ads_API_Reporting_Views",
+        "description": "Get Google Ads API reporting view docs.",
+        "mimeType": "text/plain",
+    },
+    {
+        "name": "get_tool_guide_resource",
+        "uri": "resource://Google_Ads_MCP_Tool_Guide",
+        "description": (
+            "Get a compact map of Google Ads MCP tools and selection hints."
+        ),
+        "mimeType": "text/plain",
+    },
+    {
+        "name": "get_release_notes",
+        "uri": "resource://Google_Ads_API_Release_Notes",
+        "description": "Get live Google Ads API release notes.",
+        "mimeType": "text/html",
+        "annotations": {"readOnlyHint": True, "idempotentHint": True},
+    },
+]
+RESOURCE_TEMPLATES = [
+    {
+        "name": "get_view_doc",
+        "uriTemplate": "resource://views/{view}",
+        "description": (
+            "Get resource view docs for a given Google Ads API view resource."
+        ),
+        "mimeType": "text/plain",
+    },
 ]

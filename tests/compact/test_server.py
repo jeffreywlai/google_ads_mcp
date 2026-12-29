@@ -1,11 +1,13 @@
 """Tests for the five-tool server's stdio loop."""
 
 import asyncio
+import glob
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -16,6 +18,7 @@ import mcp.types
 import pytest
 
 from ads_mcp.compact import definitions
+from ads_mcp.compact import library
 from ads_mcp.compact import server
 
 _ENVIRONMENT = {**os.environ, "GOOGLE_ADS_CREDENTIALS": "/nonexistent"}
@@ -58,6 +61,16 @@ def test_official_client_can_connect_list_and_call():
           )
       )
       failed = await client.call_tool("gaql", {}, raise_on_error=False)
+      resources = await client.list_resources()
+      templates = await client.list_resource_templates()
+      (view,) = await client.read_resource("resource://views/campaign")
+      (guide,) = await client.read_resource(resources[2].uri)
+    assert [str(resource.uri) for resource in resources] == [
+        resource["uri"] for resource in definitions.RESOURCES
+    ]
+    assert len(templates) == 1
+    assert view.text.startswith("display_name: Campaign")
+    assert "principles:" in guide.text
     assert instructions == definitions.INSTRUCTIONS
     assert [tool.name for tool in tools] == [
         "gaql",
@@ -72,6 +85,66 @@ def test_official_client_can_connect_list_and_call():
     assert failed.is_error
 
   asyncio.run(check())
+
+
+def test_resources_are_those_of_the_full_server():
+  def shown(components):
+    return [
+        component.model_dump(mode="json", exclude_none=True, exclude={"meta"})
+        for component in components
+    ]
+
+  async def list_all():
+    resources = await library.SERVER.list_resources()
+    templates = await library.SERVER.list_resource_templates()
+    return (
+        shown(resource.to_mcp_resource() for resource in resources),
+        shown(template.to_mcp_template() for template in templates),
+    )
+
+  assert asyncio.run(list_all()) == (
+      definitions.RESOURCES,
+      definitions.RESOURCE_TEMPLATES,
+  )
+
+
+@pytest.mark.parametrize(
+    "method,params",
+    [
+        ("resources/read", {"uri": "resource://nope"}),
+        ("tools/call", {"name": "nope"}),
+    ],
+)
+def test_a_failed_request_is_still_answered(method, params):
+  replies = []
+  answered = threading.Event()
+
+  def write(text):
+    replies.append(json.loads(text))
+    answered.set()
+
+  server.serve([json.dumps(_request(method, **params)).encode()], write)
+  assert answered.wait(20)
+  assert "nope" in replies[0]["error"]["message"]
+
+
+def test_diagnostics_name_the_ready_made_tool_that_ran():
+  request = _request(
+      "tools/call", name="call", arguments={"method": "get_gaql_doc"}
+  )
+  with subprocess.Popen(
+      [sys.executable, "-m", "ads_mcp.compact"],
+      stdin=subprocess.PIPE,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      env={**_ENVIRONMENT, "GOOGLE_ADS_MCP_DIAGNOSTICS": "1"},
+  ) as process:
+    process.stdin.write(json.dumps(request).encode() + b"\n")
+    process.stdin.flush()
+    process.stdout.readline()
+    _, records = process.communicate(timeout=20)
+  assert b"server_start transport=stdio" in records
+  assert b"call_start id=" in records and b"tool=get_gaql_doc" in records
 
 
 def test_only_apply_is_marked_as_changing_the_account():
@@ -129,7 +202,7 @@ def test_bad_input_does_not_stop_the_server():
       b"\n",
       {"jsonrpc": "2.0", "method": "notifications/initialized"},
       {"jsonrpc": "2.0", "id": 9, "result": {}},
-      _request("resources/list", 2),
+      _request("prompts/list", 2),
       _request("ping", 3),
   )
   assert [reply["id"] for reply in replies] == [None, 2, 3]
@@ -197,12 +270,12 @@ def test_stopping_deletes_saved_results_during_a_read(stop):
       process.stdin.write(json.dumps(message).encode() + b"\n")
       process.stdin.flush()
 
-    send(sql="SELECT 1 AS n", csv=True)
-    text = json.loads(process.stdout.readline())["result"]["content"][0][
-        "text"
-    ]
-    path = text.rpartition("All rows: ")[2]
-    assert os.path.exists(path)
+    send(sql="SELECT 1 AS n")
+    process.stdout.readline()
+    folders = os.path.join(
+        tempfile.gettempdir(), f"google_ads_mcp_session_{process.pid}_*"
+    )
+    assert glob.glob(folders)
     send(customer_id="1", query="SELECT campaign.id FROM campaign")
     time.sleep(0.5)
     if stop == "close":
@@ -215,4 +288,4 @@ def test_stopping_deletes_saved_results_during_a_read(stop):
         process.send_signal(signal.SIGINT)
         process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=20) == 0
-  assert not os.path.exists(os.path.dirname(path))
+  assert not glob.glob(folders)

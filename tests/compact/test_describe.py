@@ -38,13 +38,13 @@ from ads_mcp.tools import _service
     ],
 )
 def test_describe_finds_each_kind_of_name(name, expected):
-  text, is_error = tools.run("describe", {"names": [name]})
+  text, is_error = tools.run("describe", {"names": [name]}, tools.Session())
   assert not is_error
   assert expected in text
 
 
 def test_describe_without_names_lists_everything():
-  text, _ = tools.run("describe", {})
+  text, _ = tools.run("describe", {}, tools.Session())
   for name in ("search_term_view", "asset_group_signal_operation"):
     assert name in text
   for method in native.WRITE_METHODS:

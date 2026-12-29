@@ -76,9 +76,14 @@ class ToolDiagnostics(Middleware):
     return result
 
 
+def is_enabled() -> bool:
+  """Returns whether diagnostic records were asked for."""
+  return os.getenv("GOOGLE_ADS_MCP_DIAGNOSTICS") == "1"
+
+
 def enable_diagnostics(server: Any, transport: str) -> None:
   """Enables diagnostic stderr records when explicitly configured."""
-  if os.getenv("GOOGLE_ADS_MCP_DIAGNOSTICS") != "1":
+  if not is_enabled():
     return
   if not _LOGGER.handlers:
     handler = logging.StreamHandler(sys.stderr)

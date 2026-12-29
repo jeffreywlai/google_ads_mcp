@@ -1,7 +1,9 @@
 """The five tools. Importing this module loads the Google Ads SDK."""
 
+from collections.abc import Callable
 from collections.abc import Iterable
 from concurrent import futures
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -13,25 +15,28 @@ import traceback
 from typing import Any
 
 from fastmcp.exceptions import ToolError
+from fastmcp.tools.tool import Tool
 from google.ads.googleads.v25.services.types.google_ads_service import MutateGoogleAdsRequest
 from google.api_core import exceptions as google_exceptions
 import proto
 
 from ads_mcp.compact import definitions
+from ads_mcp.compact import library
 from ads_mcp.compact import native
 from ads_mcp.compact import results
 from ads_mcp.compact.describe import describe
+from ads_mcp.tooling import CONTROL_TAG
 from ads_mcp.tools import _gaql
 from ads_mcp.tools import _service
 from ads_mcp.tools import api
 
 _QUERY_WORKERS = 4
-_TOKEN_SECONDS = 30 * 60
+_PENDING_SECONDS = 30 * 60
 _SUMMARY_OPERATIONS = 20
 _SUMMARY_CHARS = 300
 _LIMIT = re.compile(r"\bLIMIT\s+(\d+)", re.I)
 
-# Shared validation messages name tools that only the full server has.
+# Shared messages of gaql suggest what is longer or named differently here.
 _HINTS = (
     (r"get_reporting_view_doc\('(\w+)'\)", r'describe(["\1"])'),
     (r"get_resource_metadata or search_google_ads_fields", "describe"),
@@ -40,15 +45,32 @@ _HINTS = (
         r"|search_google_ads_fields",
         "describe",
     ),
-    (r"list_accessible_accounts", "CustomerService.ListAccessibleCustomers"),
-    (r", or call get_campaign_settings", ""),
-    (
-        r" Alternatively call list_change_events with explicit"
-        r" start_date/end_date or lookback_days\.",
-        "",
-    ),
     (r"aggregate the result client-side", "aggregate them with sql"),
+    (
+        r"output_path already exists; pass overwrite=True to replace it",
+        "That file already exists. Use another name, or replace it with the"
+        " tool export_gaql_csv",
+    ),
+    (r"Omit output_path to", "Pass csv: true to"),
+    (r"output_path", "csv"),
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Pending:
+  """A change waiting for apply."""
+
+  line: str
+  make: Callable[[], str]
+  expires: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Session:
+  """What one client has fetched, and the changes it can still make."""
+
+  store: results.Results = dataclasses.field(default_factory=results.Results)
+  pending: dict[str, _Pending] = dataclasses.field(default_factory=dict)
 
 
 def _is_cut_short(query: str, row_count: int) -> bool:
@@ -61,7 +83,11 @@ def _is_cut_short(query: str, row_count: int) -> bool:
 
 
 def _fetch(
-    name: str, query: str, customer_id: str, login_customer_id: str | None
+    session: Session,
+    name: str,
+    query: str,
+    customer_id: str,
+    login_customer_id: str | None,
 ) -> tuple[results.Result, list[str]]:
   """Stores one query's rows and returns notes about what was changed."""
   prepared, metadata = api._prepare_public_gaql(  # pylint: disable=protected-access
@@ -77,8 +103,8 @@ def _fetch(
     )
     first = next(batches, None)
     if first is None:
-      return results.save(name, selected, [])
-    return results.save(
+      return session.store.save(name, selected, [])
+    return session.store.save(
         name,
         first.field_mask.paths or selected,
         (
@@ -107,17 +133,18 @@ def _fetch(
   if _is_cut_short(query, result.row_count):
     notes.append(
         "The LIMIT was reached, so this history is probably incomplete. Google"
-        " returns at most 10,000 rows per query. Pass a list of queries with"
-        " shorter date ranges to read the rest."
+        " returns at most 10,000 rows per query. To read all of it, use call"
+        " with export_change_history_csv."
     )
   return result, notes
 
 
 def gaql(
+    session: Session,
     customer_id: str | None = None,
     query: str | list[str] | None = None,
     sql: str | None = None,
-    csv: bool = False,
+    csv: bool | str = False,
     login_customer_id: str | None = None,
 ) -> str:
   """Runs GAQL queries, SQL over their rows, or both."""
@@ -128,20 +155,29 @@ def gaql(
     raise ToolError("customer_id is required with query.")
   if csv and len(queries) > 1 and not sql:
     raise ToolError("csv writes one result. Pass one query, or add sql.")
+  # A path that cannot be used should fail before Google is asked.
+  path = api._resolve_export_path(  # pylint: disable=protected-access
+      csv if isinstance(csv, str) else None, overwrite=False
+  )
   if queries:
     customer_id = _service.normalized_account_id(customer_id)
 
-  names = [results.new_name() for _ in queries]
+  names = [session.store.new_name() for _ in queries]
   with futures.ThreadPoolExecutor(_QUERY_WORKERS) as pool:
-    fetched = list(
-        pool.map(
-            lambda name, text: _fetch(
-                name, text, customer_id, login_customer_id
-            ),
-            names,
-            queries,
+    reads = [
+        pool.submit(
+            # The caller's context holds its credentials.
+            contextvars.copy_context().run,
+            _fetch,
+            session,
+            name,
+            text,
+            customer_id,
+            login_customer_id,
         )
-    )
+        for name, text in zip(names, queries)
+    ]
+    fetched = [read.result() for read in reads]
   parts = [f"Note: {note}" for _, notes in fetched for note in notes]
   final = [result for result, _ in fetched]
   if sql:
@@ -153,7 +189,7 @@ def gaql(
         for result in final
     )
     try:
-      final = [results.run_sql(sql, tables)]
+      final = [session.store.run_sql(sql, tables)]
     except ToolError as exc:
       if not names:
         raise
@@ -164,22 +200,11 @@ def gaql(
   limit = results.PREVIEW_CHARS if csv else results.INLINE_CHARS
   parts.extend(results.render(result, limit // len(final)) for result in final)
   if csv:
-    parts.append(f"All rows: {results.write_csv(final[0])}")
+    written, _, _ = api._write_csv_rows(  # pylint: disable=protected-access
+        results.exact_rows(final[0]), path, columns=final[0].columns
+    )
+    parts.append(f"All rows: {written}")
   return "\n".join(parts)
-
-
-@dataclasses.dataclass(frozen=True)
-class _Pending:
-  """A checked change waiting for apply."""
-
-  service: str
-  method: str
-  request: proto.Message
-  login_customer_id: str | None
-  expires: float
-
-
-_PENDING: dict[str, _Pending] = {}
 
 
 def _send(
@@ -197,23 +222,25 @@ def _send(
 
 
 def _hold(
-    service: str,
-    method: str,
-    request: proto.Message,
-    login_customer_id: str | None,
+    session: Session, title: str, details: Any, make: Callable[[], str]
 ) -> str:
-  """Stores a checked change and says how to apply it."""
+  """Stores a change and returns the line that makes it.
+
+  Whoever approves apply sees only its argument. The line therefore says what
+  would change, and apply takes no other wording.
+  """
+  # Without quotes and braces, the line is easy to read and to repeat.
+  text = re.sub(r'["{}\\]', "", json.dumps(details, ensure_ascii=False))
   token = secrets.token_hex(4)
-  _PENDING[token] = _Pending(
-      service,
-      method,
-      request,
-      login_customer_id,
-      time.monotonic() + _TOKEN_SECONDS,
+  line = " ".join(f"{token} {title} {text}".split())
+  if len(line) > _SUMMARY_CHARS:
+    line = f"{line[:_SUMMARY_CHARS].rstrip()}..."
+  session.pending[token] = _Pending(
+      line, make, time.monotonic() + _PENDING_SECONDS
   )
   return (
       "Nothing has changed yet. To make exactly this change, call apply with"
-      f" token {token}."
+      f" change:\n{line}"
   )
 
 
@@ -228,7 +255,7 @@ def _flat(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
   return row
 
 
-def _render_response(pages: Iterable[proto.Message]) -> str:
+def _render_response(session: Session, pages: Iterable[proto.Message]) -> str:
   """Shows a response as a table, with one row per item of its only list."""
   whole = {}
   for page in pages:
@@ -254,18 +281,66 @@ def _render_response(pages: Iterable[proto.Message]) -> str:
   rows = [_flat(row) for row in rows]
   columns = list(dict.fromkeys(name for row in rows for name in row))
   table = [tuple(row.get(name) for name in columns) for row in rows]
-  result = results.save(results.new_name(), columns, [table])
+  result = session.store.save(session.store.new_name(), columns, [table])
   parts.append(results.render(result))
   return "\n".join(parts)
 
 
-def call(
-    method: str,
+def _call_tool(
+    session: Session,
+    tool: Tool,
     request: dict[str, Any],
+    customer_id: str | None,
+    login_customer_id: str | None,
+) -> str:
+  """Runs a ready-made tool, or holds one that changes something."""
+  if CONTROL_TAG in tool.tags:
+    return "There is nothing to unlock here. Every change waits for apply."
+  accepted = tool.parameters["properties"]
+  arguments = dict(request)
+  for name, account in (
+      ("customer_id", customer_id),
+      ("login_customer_id", login_customer_id),
+  ):
+    if account is None or name not in accepted:
+      continue
+    account = _service.normalized_account_id(account, name)
+    if arguments.get(name) is None:
+      arguments[name] = account
+    elif _service.normalized_account_id(arguments[name], name) != account:
+      raise ToolError(f"request.{name} must match {name}.")
+  if not library.changes_something(tool, arguments):
+    return library.run(tool.name, arguments)
+  check = next(
+      (x for x in ("validate_only", "dry_run") if x in accepted), None
+  )
+  if check:
+    reply = library.run(tool.name, {**arguments, check: True})
+    checked = f"The check returned:\n{reply}"
+    arguments[check] = False
+  else:
+    library.check_arguments(tool, arguments)
+    checked = f"{tool.name} cannot check this without doing it."
+  make = functools.partial(library.run, tool.name, arguments)
+  return f"{checked}\n{_hold(session, tool.name, arguments, make)}"
+
+
+def call(
+    session: Session,
+    method: str,
+    request: dict[str, Any] | None = None,
     customer_id: str | None = None,
     login_customer_id: str | None = None,
 ) -> str:
-  """Runs a read method, or checks a method that changes something."""
+  """Runs a ready-made tool or API method, or holds one that writes."""
+  request = _service._request_object(request or {})  # pylint: disable=protected-access
+  if tool := library.find(method):
+    return _call_tool(session, tool, request, customer_id, login_customer_id)
+  if "." not in method:
+    raise ToolError(
+        f"There is no tool {method}. Pass describe a few words about what you"
+        " need to find one."
+    )
   service, attribute, request_type = native.resolve_method(method)
   fields = request_type.pb().DESCRIPTOR.fields_by_name
   if "customer_id" in fields:
@@ -274,19 +349,23 @@ def call(
     )
   else:
     message = _service.parse_service_request(request, request_type)
-  if method not in native.WRITE_METHODS:
+
+  def send() -> str:
     return _render_response(
-        _send(service, attribute, message, login_customer_id)
+        session, _send(service, attribute, message, login_customer_id)
     )
+
+  if method not in native.WRITE_METHODS:
+    return send()
   if "validate_only" not in fields:
     checked = "Google has no way to check this method without running it."
   else:
     message.validate_only = True
-    checked = "Google's check returned:\n" + _render_response(
-        _send(service, attribute, message, login_customer_id)
-    )
+    checked = f"Google's check returned:\n{send()}"
     message.validate_only = False
-  return f"{checked}\n{_hold(service, attribute, message, login_customer_id)}"
+  details = native.plain_message(proto.Message.pb(message))
+  held = _hold(session, method, details, lambda: f"Applied.\n{send()}")
+  return f"{checked}\n{held}"
 
 
 def _summary(request: proto.Message) -> str:
@@ -304,44 +383,93 @@ def _summary(request: proto.Message) -> str:
   return "\n".join(lines)
 
 
+def _rejections(response: proto.Message) -> dict[int, str]:
+  """Returns why Google rejects operations, by operation number."""
+  error = native.plain_message(proto.Message.pb(response)).get(
+      "partial_failure_error", {}
+  )
+  reasons = {}
+  for detail in error.get("details", []):
+    for item in detail.get("errors", []):
+      path = item.get("location", {}).get("field_path_elements", [])
+      # The first index is the operation's. Later ones are inside of it.
+      number = next((step["index"] + 1 for step in path if "index" in step), 0)
+      reasons.setdefault(number, []).append(item["message"])
+  return {number: "; ".join(reasons[number]) for number in sorted(reasons)}
+
+
+def _verdict(count: int, rejections: dict[int, str]) -> str:
+  """Says how many operations Google accepted, and why not the others."""
+  accepted = "all" if not rejections else f"{count - len(rejections)} of"
+  lines = [f"Google accepted {accepted} {count} operations."]
+  for number, reason in rejections.items():
+    lines.append(f"Operation {number or '(unnamed)'} was rejected: {reason}")
+  return "\n".join(lines)
+
+
 def mutate(
+    session: Session,
     customer_id: str,
     operations: list[dict[str, Any]],
+    partial_failure: bool = False,
     login_customer_id: str | None = None,
 ) -> str:
   """Has Google check resource changes without applying them."""
   if not operations:
     raise ToolError("operations must contain at least one operation.")
+  customer_id = _service.normalized_account_id(customer_id)
   request = _service.parse_service_request(
       {
-          "customer_id": _service.normalized_account_id(customer_id),
+          "customer_id": customer_id,
           "mutate_operations": operations,
+          "partial_failure": partial_failure,
           "validate_only": True,
       },
       MutateGoogleAdsRequest,
   )
-  _send("GoogleAdsService", "mutate", request, login_customer_id)
+  count = len(operations)
+
+  def send() -> tuple[list[proto.Message], dict[int, str]]:
+    pages = _send("GoogleAdsService", "mutate", request, login_customer_id)
+    return pages, _rejections(pages[0])
+
+  _, rejections = send()
+  if len(rejections) == count:
+    raise ToolError(_verdict(count, rejections))
   request.validate_only = False
+
+  def make() -> str:
+    pages, rejections = send()
+    reply = _render_response(session, pages)
+    return f"Applied. {_verdict(count, rejections)}\n{reply}"
+
+  extent = ", only those Google accepts" if partial_failure else ""
+  title = f"{count} operation{'s' * (count > 1)} in {customer_id}{extent}:"
+  details = operations[:_SUMMARY_OPERATIONS]
   return (
-      f"Google accepted all {len(operations)} operations:\n{_summary(request)}"
-      f"\n{_hold('GoogleAdsService', 'mutate', request, login_customer_id)}"
+      f"{_verdict(count, rejections)}\n{_summary(request)}"
+      f"\n{_hold(session, title, details, make)}"
   )
 
 
-def apply(token: str) -> str:
-  """Makes a checked change. The token is spent before anything is sent."""
-  pending = _PENDING.pop(token, None)
-  if pending is None or time.monotonic() > pending.expires:
+def apply(session: Session, change: str) -> str:
+  """Makes a held change, which is forgotten before anything is sent."""
+  words = change.split()
+  token = words[0] if words else ""
+  pending = session.pending.get(token)
+  if pending and words != pending.line.split():
     raise ToolError(
-        "This token is unknown, already used or expired. Run the check again."
+        f"Pass change exactly as the check returned it:\n{pending.line}"
+    )
+  if (
+      not session.pending.pop(token, None)
+      or time.monotonic() > pending.expires
+  ):
+    raise ToolError(
+        "This change is unknown, already made or expired. Run the check again."
     )
   try:
-    pages = _send(
-        pending.service,
-        pending.method,
-        pending.request,
-        pending.login_customer_id,
-    )
+    return pending.make()
   except ToolError as exc:
     if isinstance(exc.__cause__, google_exceptions.GoogleAPICallError):
       raise ToolError(
@@ -349,12 +477,11 @@ def apply(token: str) -> str:
           " been made. Check the account before trying again."
       ) from exc
     raise
-  return f"Applied.\n{_render_response(pages)}"
 
 
 _TOOLS = {
     "gaql": gaql,
-    "describe": describe,
+    "describe": lambda _, **arguments: describe(**arguments),
     "call": call,
     "mutate": mutate,
     "apply": apply,
@@ -363,8 +490,6 @@ _SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in definitions.TOOLS}
 
 
 def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
-  if name not in _TOOLS:
-    raise ToolError(f"Unknown tool {name}. Tools: {', '.join(_TOOLS)}.")
   accepted = _SCHEMAS[name]["properties"]
   unknown = ", ".join(sorted(arguments.keys() - accepted.keys()))
   missing = ", ".join(
@@ -378,15 +503,18 @@ def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
     )
 
 
-def run(name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+def run(
+    name: str, arguments: dict[str, Any], session: Session
+) -> tuple[str, bool]:
   """Runs one tool. Returns its text and whether it failed."""
   try:
     _check_arguments(name, arguments)
-    return _TOOLS[name](**arguments), False
+    return _TOOLS[name](session, **arguments), False
   except ToolError as exc:
+    hints = _HINTS if name == "gaql" else ()
     return (
         functools.reduce(
-            lambda text, hint: re.sub(*hint, text), _HINTS, str(exc)
+            lambda text, hint: re.sub(*hint, text), hints, str(exc)
         ),
         True,
     )

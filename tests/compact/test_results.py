@@ -1,6 +1,6 @@
 """Tests for stored results and the SQL that runs over them."""
 
-import csv
+import gc
 import os
 import re
 import subprocess
@@ -11,18 +11,14 @@ import pytest
 
 from ads_mcp.compact import results
 
-
-@pytest.fixture(autouse=True)
-def forget_results():
-  yield
-  results._KEPT.clear()  # pylint: disable=protected-access
+_STORE = results.Results()
 
 
-def _save(columns, rows):
-  return results.save(results.new_name(), columns, [rows])
+def _save(columns, rows, store=_STORE):
+  return store.save(store.new_name(), columns, [rows])
 
 
-def _campaigns():
+def _campaigns(store=_STORE):
   return _save(
       [
           "campaign.id",
@@ -31,6 +27,7 @@ def _campaigns():
           "metrics.impressions",
       ],
       [(1, "Brand", 5, 100), (2, "Shoes", 3, 200), (3, None, 0, 0)],
+      store,
   )
 
 
@@ -40,7 +37,7 @@ def _table(result) -> list[str]:
 
 
 def test_sql_uses_gaql_names_with_and_without_an_alias():
-  result = results.run_sql(
+  result = _STORE.run_sql(
       "SELECT campaign.name, x.metrics.clicks AS clicks FROM t AS x"
       " WHERE x.campaign.id < 3 ORDER BY Metrics.Clicks -- campaign.id",
       {"t": _campaigns()},
@@ -50,7 +47,7 @@ def test_sql_uses_gaql_names_with_and_without_an_alias():
 
 def test_sql_leaves_quoted_text_alone():
   table = _save(["campaign.name"], [("campaign.name",), ("other",)])
-  result = results.run_sql(
+  result = _STORE.run_sql(
       "SELECT COUNT(*) AS n FROM t WHERE \"campaign.name\" = 'campaign.name'",
       {"t": table},
   )
@@ -58,7 +55,7 @@ def test_sql_leaves_quoted_text_alone():
 
 
 def test_dividing_integer_metrics_keeps_the_fraction():
-  result = results.run_sql(
+  result = _STORE.run_sql(
       "SELECT metrics.clicks / metrics.impressions AS ctr FROM t"
       " WHERE campaign.id = 1",
       {"t": _campaigns()},
@@ -76,11 +73,11 @@ def test_numbers_are_exact_and_short():
 
 def test_results_stay_available_by_name():
   first = _campaigns()
-  second = results.run_sql(
+  second = _STORE.run_sql(
       f"SELECT campaign.id AS id, metrics.clicks AS clicks FROM {first.name}",
       {},
   )
-  joined = results.run_sql(
+  joined = _STORE.run_sql(
       f"SELECT SUM(b.clicks) AS n FROM {first.name} a"
       f" JOIN {second.name} b ON a.campaign.id = b.id",
       {},
@@ -90,7 +87,7 @@ def test_results_stay_available_by_name():
 
 def test_joined_columns_with_one_name_are_all_kept():
   table = _campaigns()
-  result = results.run_sql(
+  result = _STORE.run_sql(
       "SELECT a.campaign.name, b.campaign.name FROM t1 a JOIN t2 b"
       " ON a.campaign.id = b.campaign.id + 1 ORDER BY 1 DESC LIMIT 1",
       {"t1": table, "t2": table},
@@ -103,7 +100,7 @@ def test_regexp_median_and_json():
       ["campaign.name", "metrics.clicks", "campaign.labels"],
       [("Custom Suits", 1, [{"id": 7}]), ("Shirts", 9, []), ("custom", 4, [])],
   )
-  result = results.run_sql(
+  result = _STORE.run_sql(
       "SELECT median(metrics.clicks) AS mid, (SELECT value->>'id' FROM t,"
       " json_each(campaign.labels)) AS label FROM t"
       " WHERE campaign.name REGEXP '(?i)^custom'",
@@ -127,7 +124,7 @@ def test_regexp_median_and_json():
 def test_sql_can_only_read(sql):
   table = _campaigns()
   with pytest.raises(ToolError):
-    results.run_sql(sql, {"t": table})
+    _STORE.run_sql(sql, {"t": table})
   assert len(_table(table)) == 4
 
 
@@ -136,7 +133,7 @@ def test_sql_cannot_create_files(statement, tmp_path):
   target = tmp_path / "copy.db"
   suffix = " AS x" if statement == "ATTACH" else ""
   with pytest.raises(ToolError):
-    results.run_sql(f"{statement} '{target}'{suffix}", {})
+    _STORE.run_sql(f"{statement} '{target}'{suffix}", {})
   assert not target.exists()
 
 
@@ -151,30 +148,29 @@ def test_sql_cannot_create_files(statement, tmp_path):
 )
 def test_sql_mistakes_explain_themselves(sql, expected):
   with pytest.raises(ToolError, match=re.escape(expected)):
-    results.run_sql(sql, {"t": _campaigns()})
+    _STORE.run_sql(sql, {"t": _campaigns()})
 
 
 def test_runaway_sql_is_stopped(monkeypatch):
   monkeypatch.setattr(results, "_SQL_SECONDS", 0.05)
   with pytest.raises(ToolError, match="more than 0.05 seconds"):
-    results.run_sql(
+    _STORE.run_sql(
         "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n)"
         " SELECT COUNT(*) FROM n",
         {},
     )
 
 
-def test_long_results_are_previewed_but_saved_in_full():
+def test_long_results_are_previewed_but_kept_in_full():
   rows = [(number, "x" * 500, number) for number in range(1000)]
   result = _save(["campaign.id", "campaign.name", "metrics.clicks"], rows)
   text = results.render(result)
   assert text.startswith(f"{result.name}: 1,000 rows, too long to show.")
   assert len(text) < results.PREVIEW_CHARS + 500
   assert "x" * 200 + "..." in text and "x" * 201 not in text
-  with open(results.write_csv(result), encoding="utf-8", newline="") as file:
-    saved = list(csv.reader(file))
-  assert saved[0] == ["campaign.id", "campaign.name", "metrics.clicks"]
-  assert saved[1:] == [[str(a), b, str(c)] for a, b, c in rows]
+  assert list(results.exact_rows(result)) == [
+      dict(zip(result.columns, row)) for row in rows
+  ]
 
 
 def test_a_result_that_fits_is_never_shortened():
@@ -182,15 +178,39 @@ def test_a_result_that_fits_is_never_shortened():
   assert "y" * 5000 in results.render(result)
 
 
-def test_oldest_results_go_first_when_disk_is_short(monkeypatch):
-  first, second = _campaigns(), _campaigns()
+def test_oldest_results_of_all_sessions_go_first_when_disk_is_short(
+    monkeypatch,
+):
+  monkeypatch.setattr(results, "_SIZES", {})
+  mine, other = results.Results(), results.Results()
+  first, second = _campaigns(mine), _campaigns(other)
   size = os.path.getsize(first.path)
   monkeypatch.setattr(results, "_MAX_KEPT_BYTES", 2 * size)
-  third = _campaigns()
+  third = _campaigns(mine)
   assert not os.path.exists(first.path)
   assert len(_table(second)) == len(_table(third)) == 4
-  with pytest.raises(ToolError, match=f"{second.name}, {third.name}"):
-    results.run_sql(f"SELECT * FROM {first.name}", {})
+  with pytest.raises(ToolError, match=f"still kept: {third.name}\\."):
+    mine.run_sql(f"SELECT * FROM {first.name}", {})
+
+
+def test_results_of_an_ended_session_take_no_room(monkeypatch):
+  monkeypatch.setattr(results, "_SIZES", {})
+  ended = results.Results()
+  path = _campaigns(ended).path
+  monkeypatch.setattr(results, "_MAX_KEPT_BYTES", 2 * os.path.getsize(path))
+  del ended
+  gc.collect()
+  assert not os.path.exists(os.path.dirname(path))
+  store = results.Results()
+  kept = [_campaigns(store), _campaigns(store)]
+  assert all(os.path.exists(result.path) for result in kept)
+
+
+def test_a_session_cannot_read_the_results_of_another():
+  mine, other = results.Results(), results.Results()
+  secret = _campaigns(other)
+  with pytest.raises(ToolError, match="Results still kept: none"):
+    mine.run_sql(f"SELECT * FROM {secret.name}", {})
 
 
 def test_only_folders_of_dead_servers_are_deleted(tmp_path, monkeypatch):
@@ -212,9 +232,9 @@ def test_an_interrupted_read_leaves_nothing_behind():
     yield [(1,)]
     raise ConnectionError("stream broke")
 
-  name = results.new_name()
+  store = results.Results()
+  name = store.new_name()
   with pytest.raises(ConnectionError):
-    results.save(name, ["campaign.id"], batches())
-  directory = results._DIRECTORY.name  # pylint: disable=protected-access
-  assert f"{name}.db" not in os.listdir(directory)
-  assert name not in results._KEPT  # pylint: disable=protected-access
+    store.save(name, ["campaign.id"], batches())
+  assert not os.listdir(store._folder)  # pylint: disable=protected-access
+  assert not store._kept()  # pylint: disable=protected-access

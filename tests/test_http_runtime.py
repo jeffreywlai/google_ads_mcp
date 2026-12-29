@@ -49,7 +49,7 @@ def _token(value, *, client_id="client", subject="user", issuer="issuer"):
 
 
 @asynccontextmanager
-async def _http_runtime(verifier, **limits):
+async def _http_runtime(verifier, mcp_server=server.mcp_server, **limits):
   """Runs the application's real FastMCP HTTP/auth wiring in memory."""
   managers = []
 
@@ -61,13 +61,13 @@ async def _http_runtime(verifier, **limits):
     return manager
 
   with (
-      mock.patch.object(server.mcp_server, "auth", verifier),
+      mock.patch.object(mcp_server, "auth", verifier),
       mock.patch(
           "fastmcp.server.http.FastMCPStreamableHTTPSessionManager",
           side_effect=make_manager,
       ),
   ):
-    app = server._build_streamable_http_app()
+    app = server._build_streamable_http_app(mcp_server)
     async with asyncio.timeout(10), app.lifespan(app):
       async with httpx.AsyncClient(
           transport=httpx.ASGITransport(app=app),

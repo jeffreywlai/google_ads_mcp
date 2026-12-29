@@ -1,7 +1,7 @@
 """Session results: each one is a SQLite file that SQL can read.
 
 One file per result means parallel reads and queries never share a lock, and
-dropping a result is deleting a file. The folder goes away with the server.
+dropping a result is deleting a file. The files go away with their session.
 """
 
 from collections.abc import Iterable
@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import weakref
 
 from fastmcp.exceptions import ToolError
 
@@ -53,9 +54,11 @@ _delete_abandoned()
 _DIRECTORY = tempfile.TemporaryDirectory(  # pylint: disable=consider-using-with
     prefix=f"{_FOLDER_PREFIX}{os.getpid()}_", ignore_cleanup_errors=True
 )
+FOLDER = _DIRECTORY.name
 delete_all = _DIRECTORY.cleanup
-_NUMBERS = itertools.count(1)
-_KEPT_LOCK = threading.Lock()
+# The size of every finished result of all sessions, oldest first.
+_SIZES: dict[str, int] = {}
+_SIZES_LOCK = threading.Lock()
 
 # Matches what must stay untouched first, then dotted names.
 _SQL_PARTS = re.compile(
@@ -89,9 +92,6 @@ class Result:
   row_count: int
 
 
-_KEPT: dict[str, Result] = {}
-
-
 def _quoted(name: str) -> str:
   return '"' + name.replace('"', '""') + '"'
 
@@ -120,53 +120,20 @@ def _unique(names: Iterable[str]) -> tuple[str, ...]:
   return tuple(unique)
 
 
-def _keep(result: Result) -> None:
-  """Remembers a result, dropping the oldest ones past the disk limit."""
-  with _KEPT_LOCK:
-    _KEPT[result.name] = result
-    sizes = {name: os.path.getsize(kept.path) for name, kept in _KEPT.items()}
-    excess = sum(sizes.values()) - _MAX_KEPT_BYTES
-    for name in list(_KEPT)[:-1]:
+def _make_room(newest: str) -> None:
+  """Drops the oldest results once all sessions together use too much disk."""
+  with _SIZES_LOCK:
+    _SIZES[newest] = os.path.getsize(newest)
+    for path in list(_SIZES):
+      if not os.path.exists(path):  # Its session ended.
+        del _SIZES[path]
+    excess = sum(_SIZES.values()) - _MAX_KEPT_BYTES
+    for path in list(_SIZES)[:-1]:
       if excess <= 0:
         break
-      excess -= sizes[name]
+      excess -= _SIZES.pop(path)
       with contextlib.suppress(OSError):
-        os.remove(_KEPT.pop(name).path)
-
-
-def new_name() -> str:
-  """Reserves a name, so parallel reads can be numbered in query order."""
-  return f"r{next(_NUMBERS)}"
-
-
-def save(
-    name: str,
-    columns: Iterable[str],
-    batches: Iterable[Iterable[Sequence[Any]]],
-) -> Result:
-  """Stores rows as a result, or nothing if reading them fails."""
-  path = os.path.join(_DIRECTORY.name, f"{name}.db")
-  columns = _unique(columns)
-  declared = ", ".join(map(_column, columns))
-  insert = f"INSERT INTO data VALUES ({', '.join('?' * len(columns))})"
-  row_count = 0
-  try:
-    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
-      # Losing a temporary file only costs a rerun.
-      db.execute("PRAGMA journal_mode = OFF")
-      db.execute("PRAGMA synchronous = OFF")
-      db.execute(f"CREATE TABLE data ({declared})")
-      for batch in batches:
-        db.execute("BEGIN")
-        row_count += db.executemany(insert, batch).rowcount
-        db.execute("COMMIT")
-  except BaseException:
-    with contextlib.suppress(OSError):
-      os.remove(path)
-    raise
-  result = Result(name, path, columns, row_count)
-  _keep(result)
-  return result
+        os.remove(path)
 
 
 def _open(path: str) -> sqlite3.Connection:
@@ -206,7 +173,9 @@ class _Median:
     return statistics.median(self.values) if self.values else None
 
 
-def _explain(error: sqlite3.Error, tables: dict[str, Result]) -> str:
+def _explain(
+    error: sqlite3.Error, tables: dict[str, Result], kept: Iterable[str]
+) -> str:
   if "interrupted" in str(error):
     return (
         f"The SQL ran for more than {_SQL_SECONDS} seconds. Check the join"
@@ -218,61 +187,123 @@ def _explain(error: sqlite3.Error, tables: dict[str, Result]) -> str:
   for name, result in tables.items():
     lines.append(f"{name} has columns: {', '.join(result.columns)}")
   if "no such table" in str(error):
-    known = ", ".join(_KEPT) or "none"
+    known = ", ".join(kept) or "none"
     lines.append(f"Results still kept: {known}. Rerun the query for others.")
   return "\n".join(lines)
 
 
-def run_sql(sql: str, tables: dict[str, Result]) -> Result:
-  """Runs one read-only statement over the named and the kept results."""
-  words = set(re.findall(r"\w+", sql.lower()))
-  used = {
-      name: result
-      for name, result in {**_KEPT, **tables}.items()
-      if name in words
-  }
-  columns = {
-      column.lower() for result in used.values() for column in result.columns
-  }
-  with contextlib.closing(
-      sqlite3.connect(":memory:", isolation_level=None, uri=True)
-  ) as db:
-    # Without this, a misspelled quoted column is silently a string.
-    db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
-    db.create_function("regexp", 2, _regexp, deterministic=True)
-    db.create_aggregate("median", 1, _Median)
-    deadline = time.monotonic() + _SQL_SECONDS
-    db.set_progress_handler(lambda: time.monotonic() > deadline, 100_000)
+class Results:
+  """The results of one session, under the names its replies gave them."""
+
+  def __init__(self):
+    self._folder = tempfile.mkdtemp(dir=FOLDER)
+    self._numbers = itertools.count(1)
+    self._saved: dict[str, Result] = {}
+    weakref.finalize(self, shutil.rmtree, self._folder, ignore_errors=True)
+
+  def _kept(self) -> dict[str, Result]:
+    """Returns the results that were not dropped to make room."""
+    return {
+        name: result
+        for name, result in dict(self._saved).items()
+        if os.path.exists(result.path)
+    }
+
+  def new_name(self) -> str:
+    """Reserves a name, so parallel reads can be numbered in query order."""
+    return f"r{next(self._numbers)}"
+
+  def save(
+      self,
+      name: str,
+      columns: Iterable[str],
+      batches: Iterable[Iterable[Sequence[Any]]],
+  ) -> Result:
+    """Stores rows as a result, or nothing if reading them fails."""
+    path = os.path.join(self._folder, f"{name}.db")
+    columns = _unique(columns)
+    declared = ", ".join(map(_column, columns))
+    insert = f"INSERT INTO data VALUES ({', '.join('?' * len(columns))})"
+    row_count = 0
     try:
-      for number, (name, result) in enumerate(used.items()):
-        uri = f"{pathlib.Path(result.path).as_uri()}?mode=ro"
-        db.execute(f"ATTACH ? AS db{number}", (uri,))
-        db.execute(
-            f"CREATE TEMP VIEW {_quoted(name)} AS SELECT * FROM db{number}.data"
+      with contextlib.closing(
+          sqlite3.connect(path, isolation_level=None)
+      ) as db:
+        # Losing a temporary file only costs a rerun.
+        db.execute("PRAGMA journal_mode = OFF")
+        db.execute("PRAGMA synchronous = OFF")
+        db.execute(f"CREATE TABLE data ({declared})")
+        for batch in batches:
+          db.execute("BEGIN")
+          row_count += db.executemany(insert, batch).rowcount
+          db.execute("COMMIT")
+    except BaseException:
+      with contextlib.suppress(OSError):
+        os.remove(path)
+      raise
+    result = Result(name, path, columns, row_count)
+    self._saved[name] = result
+    _make_room(path)
+    return result
+
+  def run_sql(self, sql: str, tables: dict[str, Result]) -> Result:
+    """Runs one read-only statement over the named and the kept results."""
+    words = set(re.findall(r"\w+", sql.lower()))
+    kept = self._kept()
+    used = {
+        name: result
+        for name, result in {**kept, **tables}.items()
+        if name in words
+    }
+    columns = {
+        column.lower() for result in used.values() for column in result.columns
+    }
+    with contextlib.closing(
+        sqlite3.connect(":memory:", isolation_level=None, uri=True)
+    ) as db:
+      # Without this, a misspelled quoted column is silently a string.
+      db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
+      db.create_function("regexp", 2, _regexp, deterministic=True)
+      db.create_aggregate("median", 1, _Median)
+      deadline = time.monotonic() + _SQL_SECONDS
+      db.set_progress_handler(lambda: time.monotonic() > deadline, 100_000)
+      try:
+        for number, (name, result) in enumerate(used.items()):
+          uri = f"{pathlib.Path(result.path).as_uri()}?mode=ro"
+          db.execute(f"ATTACH ? AS db{number}", (uri,))
+          db.execute(
+              f"CREATE TEMP VIEW {_quoted(name)} AS"
+              f" SELECT * FROM db{number}.data"
+          )
+        # From here on only reads work: no ATTACH, PRAGMA or writes.
+        db.set_authorizer(
+            lambda action, *_: sqlite3.SQLITE_OK
+            if action in _READ_ACTIONS
+            else sqlite3.SQLITE_DENY
         )
-      # From here on only reads work: no ATTACH, PRAGMA or writes.
-      db.set_authorizer(
-          lambda action, *_: sqlite3.SQLITE_OK
-          if action in _READ_ACTIONS
-          else sqlite3.SQLITE_DENY
-      )
-      cursor = db.execute(_quote_fields(sql, columns))
-      if cursor.description is None:
-        raise ToolError("sql must be a SELECT.")
-      return save(
-          new_name(), [column[0] for column in cursor.description], [cursor]
-      )
-    except sqlite3.Error as exc:
-      raise ToolError(_explain(exc, used)) from exc
+        cursor = db.execute(_quote_fields(sql, columns))
+        if cursor.description is None:
+          raise ToolError("sql must be a SELECT.")
+        return self.save(
+            self.new_name(),
+            [column[0] for column in cursor.description],
+            [cursor],
+        )
+      except sqlite3.Error as exc:
+        raise ToolError(_explain(exc, used, kept)) from exc
+
+
+def _exact(value: Any) -> Any:
+  """Writes whole amounts as integers again."""
+  if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
+    return int(value)
+  return value
 
 
 def _cell(value: Any) -> Any:
   """Drops float noise, which costs tokens without adding information."""
-  if not isinstance(value, float):
-    return value
-  if value.is_integer() and abs(value) < 2**53:
-    return int(value)
-  return f"{value:.12g}"
+  value = _exact(value)
+  return f"{value:.12g}" if isinstance(value, float) else value
 
 
 def _short_cell(value: Any) -> Any:
@@ -323,11 +354,7 @@ def render(result: Result, limit: int = INLINE_CHARS) -> str:
   )
 
 
-def write_csv(result: Result) -> str:
-  """Writes every row next to the result and returns the path."""
-  path = os.path.join(_DIRECTORY.name, f"{result.name}.csv")
-  with open(path, "w", newline="", encoding="utf-8") as file:
-    writer = csv.writer(file)
-    writer.writerow(result.columns)
-    writer.writerows(map(_cell, row) for row in _rows(result))
-  return path
+def exact_rows(result: Result) -> Iterator[dict[str, Any]]:
+  """Yields every row in full precision, for a file."""
+  for row in _rows(result):
+    yield dict(zip(result.columns, map(_exact, row)))

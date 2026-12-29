@@ -117,6 +117,8 @@ _MATERIALIZED_SNAPSHOT_CACHE: OrderedDict[
     tuple[float, list[dict[str, Any]], int],
 ] = OrderedDict()
 _MATERIALIZED_SNAPSHOT_CACHE_LOCK = threading.Lock()
+# Where captured results are kept. None is the system's temporary folder.
+SNAPSHOT_FOLDER: str | None = None
 _INLINE_OMISSION_KEY = "_google_ads_mcp_inline_omission"
 _ACCOUNT_SNAPSHOT_TOKEN_PREFIX = "accounts-snapshot-v1:"
 _ACCOUNT_PAGE_TOKEN_PREFIX = "accounts-page-v1:"
@@ -3264,6 +3266,7 @@ def _build_spooled_gaql_snapshot(
   descriptor, file_path = tempfile.mkstemp(
       prefix="google_ads_mcp_snapshot_",
       suffix=".sqlite3",
+      dir=SNAPSHOT_FOLDER,
   )
   os.close(descriptor)
   sort_fields = tuple(row_sort_fields or ())

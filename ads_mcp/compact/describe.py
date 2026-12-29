@@ -7,6 +7,7 @@ from typing import Any
 
 from google.ads.googleads.v25.services.types.google_ads_service import MutateOperation
 
+from ads_mcp.compact import library
 from ads_mcp.compact import native
 from ads_mcp.tools import _gaql
 
@@ -116,7 +117,10 @@ def _unknown(name: str, fields: dict[str, dict[str, Any]]) -> str:
   known = [*fields, *_resources(), *_operations()]
   close = difflib.get_close_matches(name.lower(), known, n=5, cutoff=0.7)
   hint = f" Similar: {', '.join(close)}." if close else ""
-  return f"{name} was not found.{hint} Try a pattern such as %{name}%."
+  return (
+      f"{name} was not found.{hint} Try a pattern such as %{name}%, or say in"
+      " a few words what you need."
+  )
 
 
 def _describe_one(name: str) -> str:
@@ -125,6 +129,10 @@ def _describe_one(name: str) -> str:
   fields = _gaql._load_field_metadata()  # pylint: disable=protected-access
   if "%" in name or "*" in name:
     return _describe_pattern(name, fields)
+  if " " in name:
+    return library.search(name)
+  if tool := library.find(name):
+    return library.describe(tool)
   if name in _operations():
     return _describe_operation(name)
   if name.lower() in fields:
@@ -154,6 +162,7 @@ def describe(names: list[str] | str | None = None) -> str:
       (
           f"GAQL resources: {', '.join(_resources())}",
           f"Operations for mutate: {', '.join(_operations())}",
+          f"Tools for call: {', '.join(library.names())}",
           f"Methods for call: {', '.join(native.all_available_methods())}",
       )
   )

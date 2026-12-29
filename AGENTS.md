@@ -17,6 +17,7 @@ uv run pyink --check .
 uv run pylint ads_mcp tests --fail-under=9.5
 uv run pytest -q
 uv run -m ads_mcp.stdio
+uv run -m ads_mcp.compact
 run-mcp-server-http
 ```
 
@@ -37,10 +38,14 @@ Do not claim deployment readiness without a green locked install and checks.
   installed service schemas. Validate requests before creating a client.
 - ads_mcp/tools/api.py owns account-scoped clients, centralized errors,
   paging, exports and bounded exact-result delivery.
-- ads_mcp/compact is the opt-in five-tool stdio server. server.py and
-  definitions.py import only the standard library, so unused sessions stay
-  small; the SDK loads on the first call. Writes are sent only by apply.
-  It shares api.py, _gaql.py and _service.py with the full server.
+- ads_mcp/compact is the opt-in five-tool server. Its call tool runs every
+  registered tool by name (library.py), so a new tool needs no work there.
+  tests/compact/test_library.py fails if one becomes unreachable or could
+  change something before apply. A check-only argument other than
+  validate_only or dry_run has to be added to tools.py.
+  Its stdio loop, server.py, loads the SDK only on the first call; keep heavy
+  imports out of it and definitions.py. http_server.py keeps one
+  tools.Session per client.
 - ads_mcp/context contains generated field/view compatibility metadata.
   Regenerate after changing views.yaml, API version or MCP package version.
   Commit successful markers and .views-manifest only after all fetches pass.

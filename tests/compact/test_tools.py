@@ -1,6 +1,8 @@
 """Tests for reading, calling and changing things through the five tools."""
 
+import csv
 import datetime
+import gc
 import re
 from unittest import mock
 
@@ -15,11 +17,11 @@ from google.ads.googleads.v25.services.types.keyword_plan_idea_service import Ge
 from google.api_core import exceptions as google_exceptions
 import pytest
 
-from ads_mcp import registry  # pylint: disable=unused-import
 from ads_mcp.compact import tools
-from ads_mcp.coordinator import mcp_server
 from ads_mcp.tools import api
+from ads_mcp.tools import resources
 
+_SESSION = tools.Session()
 _QUERY = "SELECT campaign.id, campaign.name, metrics.clicks FROM campaign"
 _PAUSE = {
     "campaign_operation": {
@@ -47,10 +49,9 @@ def fixture_service():
 
 
 @pytest.fixture(autouse=True)
-def forget_state():
+def forget_changes():
   yield
-  tools._PENDING.clear()  # pylint: disable=protected-access
-  tools.results._KEPT.clear()  # pylint: disable=protected-access
+  _SESSION.pending.clear()
 
 
 def _batch(rows=((1, "Brand", 5), (2, "Shoes", 3))):
@@ -74,19 +75,20 @@ def _ads_error(message):
 
 
 def _ok(name, **arguments) -> str:
-  text, is_error = tools.run(name, arguments)
+  text, is_error = tools.run(name, arguments, _SESSION)
   assert not is_error, text
   return text
 
 
 def _error(name, **arguments) -> str:
-  text, is_error = tools.run(name, arguments)
+  text, is_error = tools.run(name, arguments, _SESSION)
   assert is_error, text
   return text
 
 
-def _token(text) -> str:
-  return re.search(r"token (\w+)\.", text)[1]
+def _change(text) -> str:
+  """Returns the line that a held change is applied with."""
+  return text.splitlines()[-1]
 
 
 def _name(text) -> str:
@@ -154,11 +156,54 @@ def test_a_retried_read_has_no_duplicate_rows(service):
   assert re.search(r"r\d+: 2 rows", text)
 
 
-def test_csv_writes_every_row(service):
+@pytest.mark.parametrize("path", [None, "new folder/clicks.csv"])
+def test_a_csv_file_outlives_the_session(service, tmp_path, monkeypatch, path):
   del service
-  text = _ok("gaql", customer_id="1", query=_QUERY, csv=True)
-  with open(text.rpartition("All rows: ")[2], encoding="utf-8") as file:
-    assert len(file.readlines()) == 3
+  monkeypatch.setenv("GOOGLE_ADS_MCP_EXPORT_DIR", str(tmp_path))
+  monkeypatch.setattr(tools.api.tempfile, "gettempdir", lambda: str(tmp_path))
+  path = path and str(tmp_path / path)
+  session = tools.Session()
+  text, _ = tools.run(
+      "gaql",
+      {
+          "customer_id": "1",
+          "query": _QUERY,
+          "sql": "SELECT campaign.name, metrics.clicks / 3 AS third FROM t",
+          "csv": path or True,
+      },
+      session,
+  )
+  saved = text.rpartition("All rows: ")[2]
+  assert path in (None, saved)
+  del session
+  gc.collect()
+  with open(saved, encoding="utf-8", newline="") as file:
+    rows = list(csv.reader(file))
+  assert rows == [
+      ["campaign.name", "third"],
+      ["Brand", str(5 / 3)],
+      ["Shoes", "1"],
+  ]
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("taken.csv", "already exists. Use another name, or replace it"),
+        ("../elsewhere.csv", "csv must be inside GOOGLE_ADS_MCP_EXPORT_DIR"),
+    ],
+)
+def test_a_csv_path_is_checked_before_reading(
+    service, tmp_path, monkeypatch, path, expected
+):
+  monkeypatch.setenv("GOOGLE_ADS_MCP_EXPORT_DIR", str(tmp_path))
+  (tmp_path / "taken.csv").write_text("keep")
+  text = _error(
+      "gaql", customer_id="1", query=_QUERY, csv=str(tmp_path / path)
+  )
+  assert expected in text
+  assert not service.search_stream.called
+  assert (tmp_path / "taken.csv").read_text() == "keep"
 
 
 def test_message_fields_hold_only_what_google_set(service):
@@ -234,6 +279,7 @@ def test_a_capped_change_history_says_so(service, query, is_noted):
   ):
     text = _ok("gaql", customer_id="1", query=query)
   assert ("probably incomplete" in text) is is_noted
+  assert ("export_change_history_csv" in text) is is_noted
 
 
 @pytest.mark.parametrize(
@@ -254,26 +300,20 @@ def test_wrong_arguments_send_nothing(service, arguments, expected):
   assert not service.search_stream.called
 
 
-def test_messages_never_name_tools_this_server_lacks(service):
-  provider = mcp_server._local_provider  # pylint: disable=protected-access
-  other_tools = {
-      component.name
-      for key, component in provider._components.items()  # pylint: disable=protected-access
-      if key.startswith("tool:")
+def test_messages_suggest_describe_for_field_names(service):
+  longer_tools = {
+      "get_reporting_view_doc",
+      "get_resource_metadata",
+      "search_google_ads_fields",
   }
-  assert "get_reporting_view_doc" in other_tools
   queries = [
       "SELECT campaign.id, segments.product_item_id FROM ad_schedule_view",
       "SELECT campaign.nam FROM campaign",
       "SELECT SUM(metrics.clicks) FROM campaign GROUP BY campaign.id",
       "SELECT campaign.id FROM campaign WHERE campaign.id = 1 OR 2 = 2",
-      "SELECT customer_lifecycle_goal.id FROM customer_lifecycle_goal",
-      "SELECT change_event.user_email FROM change_event LIMIT 5",
-      "SELECT change_event.user_email FROM change_event WHERE"
-      " change_event.change_date_time > '2026-01-01' LIMIT 5",
   ]
   texts = [
-      tools.run("gaql", {"customer_id": "1", "query": query})[0]
+      tools.run("gaql", {"customer_id": "1", "query": query}, _SESSION)[0]
       for query in queries
   ]
   for message in (
@@ -283,8 +323,9 @@ def test_messages_never_name_tools_this_server_lacks(service):
   ):
     service.search_stream.side_effect = _ads_error(message)
     texts.append(_error("gaql", customer_id="1", query=_QUERY))
+  assert "describe" in texts[0]
   for text in texts:
-    assert not set(re.findall(r"[a-z_]+", text)) & other_tools, text
+    assert not set(re.findall(r"[a-z_]+", text)) & longer_tools, text
 
 
 def test_mutate_checks_first_and_apply_sends_the_same_change_once(service):
@@ -303,35 +344,127 @@ def test_mutate_checks_first_and_apply_sends_the_same_change_once(service):
   assert '"status": "PAUSED"' in text
   assert [request["validate_only"] for request in sent] == [True]
 
-  assert "customers/123/campaigns/1" in _ok("apply", token=_token(text))
+  # Whoever approves apply sees nothing but this line.
+  change = _change(text)
+  for detail in ("1 operation in 123", "customers/123/campaigns/1", "PAUSED"):
+    assert detail in change
+  other = change.replace("PAUSED", "ENABLED")
+  assert change in _error("apply", change=other)
+  assert change in _error("apply", change=change.split()[0])
+  assert len(sent) == 1
+
+  assert "customers/123/campaigns/1" in _ok("apply", change=f" {change}\n")
   assert sent[1] == {**sent[0], "validate_only": False}
 
-  assert "already used" in _error("apply", token=_token(text))
+  assert "already made" in _error("apply", change=change)
   assert len(sent) == 2
+
+
+def test_a_long_change_has_a_line_that_can_be_repeated(service):
+  service.mutate.return_value = MutateGoogleAdsResponse()
+  text = _ok("mutate", customer_id="123", operations=[_PAUSE] * 50)
+  assert "50 operations in 123" in _change(text)
+  assert len(_change(text)) < 310
+  _ok("apply", change=_change(text))
+  assert (
+      len(service.mutate.call_args.kwargs["request"].mutate_operations) == 50
+  )
+
+
+def _partial_failure(*messages):
+  """Returns a response that rejects the operations with a message."""
+  errors = [
+      GoogleAdsError(
+          message=message,
+          location={
+              "field_path_elements": [
+                  {"field_name": "mutate_operations", "index": index},
+                  {"field_name": "campaign_operation"},
+              ]
+          },
+      )
+      for index, message in enumerate(messages)
+      if message
+  ]
+  response = MutateGoogleAdsResponse()
+  native = MutateGoogleAdsResponse.pb(response)
+  native.partial_failure_error.message = "Multiple errors in 'details'."
+  native.partial_failure_error.details.add().Pack(
+      GoogleAdsFailure.pb(GoogleAdsFailure(errors=errors))
+  )
+  return response
+
+
+def test_valid_operations_can_be_applied_without_the_rejected_ones(service):
+  sent = []
+  service.mutate.side_effect = lambda request: (
+      sent.append((request.partial_failure, request.validate_only))
+      or _partial_failure(None, "Budget too low")
+  )
+  text = _ok(
+      "mutate", customer_id="1", operations=[_PAUSE] * 2, partial_failure=True
+  )
+  verdict = (
+      "Google accepted 1 of 2 operations.\n"
+      "Operation 2 was rejected: Budget too low"
+  )
+  assert text.startswith(verdict)
+  assert "2 operations in 1, only those Google accepts:" in _change(text)
+  assert f"Applied. {verdict}" in _ok("apply", change=_change(text))
+  assert sent == [(True, True), (True, False)]
+
+
+def test_nothing_is_held_when_every_operation_is_rejected(service):
+  service.mutate.return_value = _partial_failure("Too low", "Too high")
+  text = _error(
+      "mutate", customer_id="1", operations=[_PAUSE] * 2, partial_failure=True
+  )
+  assert "Too low" in text and "Too high" in text
+  assert not _SESSION.pending
 
 
 def test_a_rejected_change_cannot_be_applied(service):
   service.mutate.side_effect = _ads_error("Budget too low")
   text = _error("mutate", customer_id="123", operations=[_PAUSE])
   assert "Budget too low" in text
-  assert not tools._PENDING  # pylint: disable=protected-access
+  assert not _SESSION.pending
 
 
-def test_an_expired_token_changes_nothing(service, monkeypatch):
+def test_an_expired_change_is_not_made(service, monkeypatch):
   service.mutate.return_value = MutateGoogleAdsResponse()
   text = _ok("mutate", customer_id="123", operations=[_PAUSE])
   later = tools.time.monotonic() + 31 * 60
   monkeypatch.setattr(tools.time, "monotonic", lambda: later)
-  assert "expired" in _error("apply", token=_token(text))
+  assert "expired" in _error("apply", change=_change(text))
   assert service.mutate.call_count == 1
 
 
-def test_a_lost_connection_during_apply_is_not_retried(service):
+@pytest.mark.parametrize("change", ["", "  ", "12345678", "12345678 pause it"])
+def test_an_unknown_change_is_refused(service, change):
+  assert "unknown" in _error("apply", change=change)
+  assert not service.mock_calls
+
+
+@pytest.mark.parametrize("through", ["mutate", "call"])
+def test_a_lost_connection_during_apply_is_not_retried(
+    service, monkeypatch, through
+):
+  monkeypatch.setattr(resources, "get_ads_client", api.get_ads_client)
   service.mutate.return_value = MutateGoogleAdsResponse()
-  token = _token(_ok("mutate", customer_id="123", operations=[_PAUSE]))
+  if through == "mutate":
+    text = _ok("mutate", customer_id="123", operations=[_PAUSE])
+  else:
+    # The full server's own tool has to give the same warning.
+    text = _ok(
+        "call",
+        method="mutate_ads_resources",
+        customer_id="123",
+        request={"operations": [_PAUSE]},
+    )
   service.mutate.side_effect = google_exceptions.ServiceUnavailable("gone")
-  assert "may or may not have been made" in _error("apply", token=token)
-  assert "already used" in _error("apply", token=token)
+  change = _change(text)
+  assert "may or may not have been made" in _error("apply", change=change)
+  assert "already made" in _error("apply", change=change)
   assert service.mutate.call_count == 2
 
 
@@ -386,8 +519,9 @@ def test_call_only_sends_a_write_after_apply(service):
   )
   assert "no way to check" in text
   assert not service.dismiss_recommendation.called
+  assert "customers/123/recommendations/1" in _change(text)
   service.dismiss_recommendation.return_value = MutateGoogleAdsResponse()
-  _ok("apply", token=_token(text))
+  _ok("apply", change=_change(text))
   assert service.dismiss_recommendation.call_count == 1
 
 
@@ -439,7 +573,7 @@ def test_call_validates_a_write_when_google_can(
   )
   text = _ok("call", customer_id="123", method=method, request=request_fields)
   assert validated == [True]
-  _ok("apply", token=_token(text))
+  _ok("apply", change=_change(text))
   assert validated == [True, False]
 
 
@@ -456,6 +590,7 @@ def test_call_validates_a_write_when_google_can(
         ),
         ("KeywordPlanIdeaService.Nope", "does not exist"),
         ("os.system", "does not exist"),
+        ("__import__", "There is no tool"),
     ],
 )
 def test_call_refuses_other_methods(service, method, expected):

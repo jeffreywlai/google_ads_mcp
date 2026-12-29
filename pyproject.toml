@@ -55,6 +55,7 @@ dev = [
 [project.scripts]
 run-mcp-server = "ads_mcp.stdio:main"
 run-mcp-server-compact = "ads_mcp.compact.server:main"
+run-mcp-server-compact-http = "ads_mcp.compact.http_server:main"
 run-mcp-server-http = "ads_mcp.server:main"
 
 [tool.pyink]

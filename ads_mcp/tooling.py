@@ -26,6 +26,7 @@ from mcp.types import ToolAnnotations
 READ_TAG = "read"
 MUTATE_TAG = "mutate"
 WRITE_TAG = "write"
+CONTROL_TAG = "control"
 
 _COMMON_DISCOVERY_ARGS = {
     "customer_id",
@@ -33,7 +34,7 @@ _COMMON_DISCOVERY_ARGS = {
     "limit",
     "partial_failure",
 }
-_GENERIC_TAGS = {READ_TAG, MUTATE_TAG, WRITE_TAG, "control"}
+_GENERIC_TAGS = {READ_TAG, MUTATE_TAG, WRITE_TAG, CONTROL_TAG}
 _WORKFLOW_TAG_PRIORITY = [
     "guide",
     "profiles",
@@ -207,7 +208,7 @@ def session_control_tool(
 ) -> Callable[..., Any]:
   """Registers a per-session server control tool."""
   return mcp.tool(
-      tags=_merge_tags(["control"], tags),
+      tags=_merge_tags([CONTROL_TAG], tags),
       annotations=_build_annotations(
           read_only=False,
           destructive=False,
