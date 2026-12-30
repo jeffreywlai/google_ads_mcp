@@ -525,6 +525,37 @@ def test_call_only_sends_a_write_after_apply(service):
   assert service.dismiss_recommendation.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "method,items,request_fields",
+    [
+        (
+            "add_shared_set_keywords",
+            "keywords",
+            {
+                "shared_set_id": "9",
+                "keywords": [{"text": "free shirt", "match_type": "EXACT"}],
+            },
+        ),
+        (
+            "ConversionUploadService.UploadClickConversions",
+            "conversions",
+            {"conversions": [{"gclid": "a"}], "partial_failure": True},
+        ),
+    ],
+)
+def test_a_cut_line_still_says_how_many_items_change(
+    service, method, items, request_fields
+):
+  service.upload_click_conversions.return_value = (
+      UploadClickConversionsResponse()
+  )
+  request_fields = {**request_fields, items: request_fields[items] * 100}
+  text = _ok("call", customer_id="123", method=method, request=request_fields)
+  change = _change(text)
+  assert f"{method} (100 {items})" in change
+  assert len(change) < 310
+
+
 def test_every_rejected_upload_row_is_readable(service):
   response = UploadClickConversionsResponse()
   native = UploadClickConversionsResponse.pb(response)

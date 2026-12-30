@@ -59,9 +59,9 @@ for breaking changes, validation, and the upstream `vertical_ads_item_bid` gap.
 | `apply` | Makes a change that `mutate` or `call` prepared |
 
 Only `apply` changes the account or replaces a file. Its argument is a line
-that says what would change, so an approval prompt for `apply` shows it. You can
-allow the other four without being asked; allowing the whole server also allows
-`apply`.
+that says what would change, so an approval prompt for `apply` shows it. A long
+line is cut, but still says how many items it covers. You can allow the other
+four without being asked; allowing the whole server also allows `apply`.
 
 Named results such as `r1` last until the session ends; CSV files stay. Over
 HTTP, the results and prepared changes of each client are kept apart. An unused

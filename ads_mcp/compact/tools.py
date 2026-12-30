@@ -244,6 +244,16 @@ def _hold(
   )
 
 
+def _counted(title: str, details: dict[str, Any]) -> str:
+  """Adds how many items a change covers, because a long line is cut."""
+  counts = [
+      f"{len(value)} {name}"
+      for name, value in details.items()
+      if isinstance(value, list) and len(value) > 1
+  ]
+  return f"{title} ({', '.join(counts)})" if counts else title
+
+
 def _flat(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
   """Joins nested message fields into dotted column names."""
   row = {}
@@ -321,8 +331,9 @@ def _call_tool(
   else:
     library.check_arguments(tool, arguments)
     checked = f"{tool.name} cannot check this without doing it."
+  title = _counted(tool.name, arguments)
   make = functools.partial(library.run, tool.name, arguments)
-  return f"{checked}\n{_hold(session, tool.name, arguments, make)}"
+  return f"{checked}\n{_hold(session, title, arguments, make)}"
 
 
 def call(
@@ -364,7 +375,8 @@ def call(
     checked = f"Google's check returned:\n{send()}"
     message.validate_only = False
   details = native.plain_message(proto.Message.pb(message))
-  held = _hold(session, method, details, lambda: f"Applied.\n{send()}")
+  title = _counted(method, details)
+  held = _hold(session, title, details, lambda: f"Applied.\n{send()}")
   return f"{checked}\n{held}"
 
 
