@@ -132,14 +132,15 @@ def _unique(names: Iterable[str]) -> tuple[str, ...]:
 def make_room() -> None:
   """Drops the oldest results once all sessions together use too much disk.
 
-  This runs before a tool does, so that no tool loses what it just stored.
+  This runs before a tool does, so that no tool loses what it just stored. The
+  newest result stays whatever its size, because follow-ups are about it.
   """
   with _SIZES_LOCK:
     for path in list(_SIZES):
       if not os.path.exists(path):  # Its session ended.
         del _SIZES[path]
     excess = sum(_SIZES.values()) - _MAX_KEPT_BYTES
-    for path in list(_SIZES):
+    for path in list(_SIZES)[:-1]:
       if excess <= 0:
         break
       excess -= _SIZES.pop(path)

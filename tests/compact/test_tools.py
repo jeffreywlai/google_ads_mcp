@@ -168,6 +168,10 @@ def test_a_call_keeps_its_own_results_when_disk_is_short(service, monkeypatch):
   assert text.splitlines()[-1] == "2"
   text = _ok("gaql", customer_id="1", query=[_QUERY, _QUERY])
   assert text.count("1,Brand,5") == 2
+  # The newest result is over the limit too, but can still be asked about.
+  text = _ok("gaql", customer_id="1", query=_QUERY)
+  text = _ok("gaql", sql=f"SELECT COUNT(*) AS n FROM {_name(text)}")
+  assert text.splitlines()[-1] == "2"
 
 
 def test_a_sql_mistake_does_not_cost_another_query(service):
