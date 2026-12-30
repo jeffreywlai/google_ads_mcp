@@ -160,6 +160,16 @@ def test_several_queries_keep_their_order_and_can_be_joined(service):
   assert text.splitlines()[-1] == "Brand,Group,5"
 
 
+def test_a_call_keeps_its_own_results_when_disk_is_short(service, monkeypatch):
+  del service
+  monkeypatch.setattr(tools.results, "_MAX_KEPT_BYTES", 1)
+  sql = "SELECT COUNT(*) AS n FROM t1 JOIN t2 USING (campaign.id)"
+  text = _ok("gaql", customer_id="1", query=[_QUERY, _QUERY], sql=sql)
+  assert text.splitlines()[-1] == "2"
+  text = _ok("gaql", customer_id="1", query=[_QUERY, _QUERY])
+  assert text.count("1,Brand,5") == 2
+
+
 def test_a_sql_mistake_does_not_cost_another_query(service):
   text = _error(
       "gaql", customer_id="1", query=_QUERY, sql="SELECT nope FROM t"
@@ -593,6 +603,42 @@ def test_a_cut_line_still_says_how_many_items_change(
   change = _change(text)
   assert f"{method} (100 {items})" in change
   assert len(change) < 310
+
+
+def test_a_cut_line_still_shows_which_file_is_replaced():
+  query = f"SELECT {', '.join(['campaign.id'] * 40)} FROM campaign"
+  text = _ok(
+      "call",
+      customer_id="1",
+      method="export_gaql_csv",
+      request={
+          "query": query,
+          "output_path": "/tmp/report.csv",
+          "overwrite": True,
+      },
+  )
+  assert "output_path: /tmp/report.csv" in _change(text)
+
+
+def test_apply_shows_why_google_rejected_every_operation(service):
+  rejected = MutateGoogleAdsResponse(mutate_operation_responses=[{}, {}])
+  native = MutateGoogleAdsResponse.pb(rejected)
+  native.partial_failure_error.message = "Multiple errors in 'details'."
+  native.partial_failure_error.details.add().Pack(
+      GoogleAdsFailure.pb(
+          GoogleAdsFailure(errors=[GoogleAdsError(message="Budget is shared")])
+      )
+  )
+  service.mutate.side_effect = [MutateGoogleAdsResponse(), rejected]
+  text = _ok(
+      "mutate",
+      customer_id="123",
+      operations=[_PAUSE] * 2,
+      partial_failure=True,
+  )
+  text = _ok("apply", change=_change(text))
+  assert "Budget is shared" in text
+  assert "mutate_operation_responses: 2, all empty." in text
 
 
 def test_every_rejected_upload_row_is_readable(service):

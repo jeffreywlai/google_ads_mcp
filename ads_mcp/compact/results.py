@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import contextlib
 import csv
 import dataclasses
+import functools
 import io
 import itertools
 import json
@@ -128,15 +129,17 @@ def _unique(names: Iterable[str]) -> tuple[str, ...]:
   return tuple(unique)
 
 
-def _make_room(newest: str) -> None:
-  """Drops the oldest results once all sessions together use too much disk."""
+def make_room() -> None:
+  """Drops the oldest results once all sessions together use too much disk.
+
+  This runs before a tool does, so that no tool loses what it just stored.
+  """
   with _SIZES_LOCK:
-    _SIZES[newest] = os.path.getsize(newest)
     for path in list(_SIZES):
       if not os.path.exists(path):  # Its session ended.
         del _SIZES[path]
     excess = sum(_SIZES.values()) - _MAX_KEPT_BYTES
-    for path in list(_SIZES)[:-1]:
+    for path in list(_SIZES):
       if excess <= 0:
         break
       excess -= _SIZES.pop(path)
@@ -167,8 +170,24 @@ def _quote_fields(sql: str, columns: set[str]) -> str:
   return _SQL_PARTS.sub(quote, sql)
 
 
+@functools.lru_cache(maxsize=32)
+def _pattern(text: str) -> re.Pattern[str]:
+  """Compiles a pattern unless it could run for hours on a single text.
+
+  Python cannot stop a search, and all other calls would wait for it. Nested
+  repeats take over 100 ms for these short texts, other patterns microseconds.
+  """
+  pattern = re.compile(text)
+  start = time.thread_time()
+  for probe in ("a" * 22, "1" * 22, "a " * 11):
+    pattern.search(f"{probe}!")
+  if time.thread_time() - start > 0.05:
+    raise ValueError("The pattern has nested repeats.")
+  return pattern
+
+
 def _regexp(pattern: str, value: Any) -> bool:
-  return value is not None and re.search(pattern, str(value)) is not None
+  return value is not None and _pattern(pattern).search(str(value)) is not None
 
 
 class _Median:
@@ -195,7 +214,10 @@ def _explain(
     )
   lines = [f"SQL error: {error}"]
   if "user-defined function" in str(error):
-    lines.append("REGEXP patterns use Python syntax; median() needs numbers.")
+    lines.append(
+        "REGEXP patterns use Python syntax, without nested repeats such as"
+        " (a+)+, which can run for hours. median() needs numbers."
+    )
   for name, result in tables.items():
     lines.append(f"{name} has columns: {', '.join(result.columns)}")
   if "no such table" in str(error):
@@ -255,7 +277,8 @@ class Results:
       raise
     result = Result(name, path, columns, row_count)
     self._saved[name] = result
-    _make_room(path)
+    with _SIZES_LOCK:
+      _SIZES[path] = os.path.getsize(path)
     return result
 
   def run_sql(self, sql: str, tables: dict[str, Result]) -> Result:
@@ -358,7 +381,8 @@ def render(result: Result, limit: int = INLINE_CHARS) -> str:
   if complete:
     return f"{title}\n{header}{''.join(lines)}"
   lines, _ = _fitting_lines(
-      _lines(map(_short_cell, row) for row in _rows(result)), PREVIEW_CHARS
+      _lines(map(_short_cell, row) for row in _rows(result)),
+      min(limit, PREVIEW_CHARS),
   )
   return (
       f"{title}, too long to show. Preview of the first {len(lines)}; use sql"

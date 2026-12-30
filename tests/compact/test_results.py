@@ -189,6 +189,27 @@ def test_long_results_are_previewed_but_kept_in_full():
   ]
 
 
+def test_a_preview_keeps_to_a_smaller_limit():
+  result = _save(["campaign.name"], [("x" * 50,)] * 1000)
+  assert len(results.render(result, 500)) < 800
+
+
+@pytest.mark.parametrize(
+    "pattern,matches",
+    [(r"(\w+\s*)+$", None), (r"^\S+(\s+\S+){3,}$", 1), (r"(suit|shirt)s?", 1)],
+)
+def test_only_patterns_that_could_hang_the_server_are_refused(
+    pattern, matches
+):
+  text = "mens custom dress shirts with french cuffs and a collar!"
+  sql = f"SELECT '{text}' REGEXP '{pattern}' AS found"
+  if matches is None:
+    with pytest.raises(ToolError, match="nested repeats"):
+      _STORE.run_sql(sql, {})
+  else:
+    assert _table(_STORE.run_sql(sql, {})) == ["found", str(matches)]
+
+
 def test_a_result_that_fits_is_never_shortened():
   result = _save(["campaign.name"], [("y" * 5000,)])
   assert "y" * 5000 in results.render(result)
@@ -203,6 +224,7 @@ def test_oldest_results_of_all_sessions_go_first_when_disk_is_short(
   size = os.path.getsize(first.path)
   monkeypatch.setattr(results, "_MAX_KEPT_BYTES", 2 * size)
   third = _campaigns(mine)
+  results.make_room()
   assert not os.path.exists(first.path)
   assert len(_table(second)) == len(_table(third)) == 4
   with pytest.raises(ToolError, match=f"still kept: {third.name}\\."):
@@ -219,6 +241,7 @@ def test_results_of_an_ended_session_take_no_room(monkeypatch):
   assert not os.path.exists(os.path.dirname(path))
   store = results.Results()
   kept = [_campaigns(store), _campaigns(store)]
+  results.make_room()
   assert all(os.path.exists(result.path) for result in kept)
 
 

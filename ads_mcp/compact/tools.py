@@ -240,6 +240,11 @@ def _hold(
   Whoever approves apply sees only its argument. The line therefore says what
   would change, and apply takes no other wording.
   """
+  if isinstance(details, dict):
+    # The end of a long line is cut, so a query must not hide a file's path.
+    details = dict(
+        sorted(details.items(), key=lambda item: len(_plain(item[1])))
+    )
   token = secrets.token_hex(4)
   line = " ".join(f"{token} {title} {_plain(details)}".split())
   if len(line) > _SUMMARY_CHARS:
@@ -296,9 +301,12 @@ def _render_response(session: Session, pages: Iterable[proto.Message]) -> str:
     ]
     if whole:
       text = json.dumps(whole, ensure_ascii=False)
-      parts.append(f"Besides {lists[0]}: {text[: results.PREVIEW_CHARS]}")
+      parts.append(f"Besides {lists[0]}: {text[: results.INLINE_CHARS]}")
   rows = [_flat(row) for row in rows]
   columns = list(dict.fromkeys(name for row in rows for name in row))
+  if not columns:  # Rejected items have empty results.
+    parts.append(f"{lists[0]}: {len(rows)}, all empty.")
+    return "\n".join(parts)
   table = [tuple(row.get(name) for name in columns) for row in rows]
   result = session.store.save(session.store.new_name(), columns, [table])
   parts.append(results.render(result))
@@ -528,6 +536,7 @@ def run(
     name: str, arguments: dict[str, Any], session: Session
 ) -> tuple[str, bool]:
   """Runs one tool. Returns its text and whether it failed."""
+  results.make_room()
   try:
     _check_arguments(name, arguments)
     return _TOOLS[name](session, **arguments), False
