@@ -32,6 +32,7 @@ import errno
 import functools
 import hashlib
 import importlib.metadata
+import itertools
 import json
 import math
 import operator
@@ -44,6 +45,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+from typing import TypeVar
 import uuid
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
@@ -55,6 +57,7 @@ from google.ads.googleads.errors import GoogleAdsException
 from google.ads.googleads.util import get_nested_attr
 from google.ads.googleads.v25.services.services.customer_service import CustomerServiceClient
 from google.ads.googleads.v25.services.services.google_ads_service import GoogleAdsServiceClient
+from google.protobuf.descriptor import FieldDescriptor
 from google.protobuf.field_mask_pb2 import FieldMask
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message as ProtobufMessage
@@ -76,6 +79,7 @@ from ads_mcp.tools._gaql import prepare_gaql_query
 from ads_mcp.tools._gaql import preprocess_gaql_query
 from ads_mcp.utils import ROOT_DIR
 
+_ReadResult = TypeVar("_ReadResult")
 _ADS_CLIENTS: OrderedDict[str | None, GoogleAdsClient] = OrderedDict()
 _ADS_CLIENT_BUILDS: dict[str | None, futures.Future] = {}
 _ADS_CLIENTS_LOCK = threading.Lock()
@@ -114,6 +118,8 @@ _MATERIALIZED_SNAPSHOT_CACHE: OrderedDict[
     tuple[float, list[dict[str, Any]], int],
 ] = OrderedDict()
 _MATERIALIZED_SNAPSHOT_CACHE_LOCK = threading.Lock()
+# Where captured results are kept. None is the system's temporary folder.
+SNAPSHOT_FOLDER: str | None = None
 _INLINE_OMISSION_KEY = "_google_ads_mcp_inline_omission"
 _ACCOUNT_SNAPSHOT_TOKEN_PREFIX = "accounts-snapshot-v1:"
 _ACCOUNT_PAGE_TOKEN_PREFIX = "accounts-page-v1:"
@@ -1397,6 +1403,16 @@ def format_value(value: Any) -> Any:
   return return_value
 
 
+_NUMBER_TYPES = frozenset(
+    (
+        FieldDescriptor.CPPTYPE_INT32,
+        FieldDescriptor.CPPTYPE_INT64,
+        FieldDescriptor.CPPTYPE_UINT32,
+        FieldDescriptor.CPPTYPE_UINT64,
+        FieldDescriptor.CPPTYPE_FLOAT,
+        FieldDescriptor.CPPTYPE_DOUBLE,
+    )
+)
 _LIFT_METRIC_PREFIXES = (
     "absolute_brand_lift",
     "brand_lift_",
@@ -1431,14 +1447,25 @@ def _extract_gaql_field_value(row: Any, field_name: str) -> Any:
   return format_value(get_nested_attr(row, field_name))
 
 
-@functools.lru_cache(maxsize=256)
-def _native_columns(
-    row_descriptor: Any, paths: tuple[str, ...]
-) -> dict[str, tuple[Callable[[Any], Any], dict[int, str] | None]]:
-  """Maps scalar and enum columns to a protobuf getter and enum names.
+def _is_set(message: Any, names: Iterable[str]) -> bool:
+  """Returns whether Google sent the field at the end of a path."""
+  for name in names:
+    if not message.HasField(name):
+      return False
+    message = getattr(message, name)
+  return True
 
-  Repeated, message, and presence-sensitive lift columns are left out because
-  they need _extract_gaql_field_value.
+
+@functools.lru_cache(maxsize=256)
+def _native_columns(row_descriptor: Any, paths: tuple[str, ...]) -> dict[
+    str,
+    tuple[Callable[[Any], Any], dict[int, str] | None, tuple[str, ...] | None],
+]:
+  """Maps scalar and enum columns to how they are read.
+
+  Each has a protobuf getter, the names of an enum, and for a number the path
+  that shows whether Google sent it. Repeated, message, and presence-sensitive
+  lift columns are left out because they need _extract_gaql_field_value.
   """
   columns = {}
   for path in paths:
@@ -1461,12 +1488,26 @@ def _native_columns(
             {value.number: value.name for value in field.enum_type.values}
             if field.enum_type
             else None,
+            # Without presence of its own, a number is missing with its parent.
+            tuple(native_names if field.has_presence else native_names[:-1])
+            if field.cpp_type in _NUMBER_TYPES
+            else None,
         )
   return columns
 
 
-def _iter_batch_dicts(batch: Any) -> Iterator[dict[str, Any]]:
-  """Yields plain rows, reading scalars and enums without proto-plus."""
+def iter_batch_values(
+    batch: Any,
+    read_other: Callable[[Any, str], Any] = _extract_gaql_field_value,
+    missing_numbers_as_none: bool = False,
+) -> Iterator[tuple[Any, ...]]:
+  """Yields plain values, reading scalars and enums without proto-plus.
+
+  Values follow the order of batch.field_mask.paths. read_other gets a row and
+  a path for the repeated, message and lift columns. A number that Google left
+  out, such as the quality score of a keyword without one, reads as 0 unless
+  missing_numbers_as_none is set.
+  """
   paths = tuple(batch.field_mask.paths)
   native_rows = (
       list(proto.Message.pb(batch).results)
@@ -1480,13 +1521,24 @@ def _iter_batch_dicts(batch: Any) -> Iterator[dict[str, Any]]:
 
   def read_column(path: str) -> Iterable[Any]:
     if path not in native:
-      return (_extract_gaql_field_value(row, path) for row in rows)
-    getter, names = native[path]
+      return (read_other(row, path) for row in rows)
+    getter, names, number = native[path]
     values = map(getter, native_rows)
+    if missing_numbers_as_none and number:
+      return (
+          value if value or _is_set(row, number) else None
+          for value, row in zip(values, native_rows)
+      )
     # Keep the number when Google returns an enum value newer than the SDK.
     return (names.get(v, v) for v in values) if names else values
 
-  for values in zip(*map(read_column, paths)):
+  return zip(*map(read_column, paths))
+
+
+def _iter_batch_dicts(batch: Any) -> Iterator[dict[str, Any]]:
+  """Yields plain rows keyed by GAQL field name."""
+  paths = tuple(batch.field_mask.paths)
+  for values in iter_batch_values(batch):
     yield dict(zip(paths, values))
 
 
@@ -3209,24 +3261,32 @@ def merge_temp_csv_files(
     return output_path, output_columns, os.path.getsize(output_path)
 
 
-def _iter_gaql_query_attempt(
+def iter_gaql_batches(
     query: str,
     customer_id: str,
     login_customer_id: str | None = None,
-) -> Iterator[dict[str, Any]]:
-  """Yields plain rows from one Google Ads streaming-query attempt."""
+) -> Iterator[Any]:
+  """Yields native batches from one Google Ads streaming-query attempt."""
   query = preprocess_gaql(query)
   ads_client = get_ads_client(login_customer_id)
   ads_service: GoogleAdsServiceClient = ads_client.get_service(
       "GoogleAdsService"
   )
   with handle_google_ads_errors(reraise_google_ads=True):
-    query_res = ads_service.search_stream(
+    yield from ads_service.search_stream(
         query=query,
         customer_id=customer_id,
     )
-    for batch in query_res:
-      yield from _iter_batch_dicts(batch)
+
+
+def _iter_gaql_query_attempt(
+    query: str,
+    customer_id: str,
+    login_customer_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+  """Yields plain rows from one Google Ads streaming-query attempt."""
+  for batch in iter_gaql_batches(query, customer_id, login_customer_id):
+    yield from _iter_batch_dicts(batch)
 
 
 def _build_spooled_gaql_snapshot(
@@ -3240,6 +3300,7 @@ def _build_spooled_gaql_snapshot(
   descriptor, file_path = tempfile.mkstemp(
       prefix="google_ads_mcp_snapshot_",
       suffix=".sqlite3",
+      dir=SNAPSHOT_FOLDER,
   )
   os.close(descriptor)
   sort_fields = tuple(row_sort_fields or ())
@@ -3346,27 +3407,32 @@ def _build_spooled_gaql_snapshot(
     raise
 
 
+def with_read_retries(read: Callable[[], _ReadResult]) -> _ReadResult:
+  """Repeats a whole GAQL read after transient errors. Never wrap a write."""
+  for attempt in itertools.count():
+    try:
+      return read()
+    except GoogleAdsException as e:
+      if attempt == 2 or not _is_retryable_google_ads_error(e):
+        raise ToolError(_format_google_ads_error(e)) from e
+      time.sleep(2**attempt)
+
+
 def run_gaql_query(
     query: str,
     customer_id: str,
     login_customer_id: str | None = None,
 ) -> list[dict[str, Any]]:
   """Executes a GAQL query and returns formatted rows."""
-  for attempt in range(3):
-    try:
-      return list(
+  return with_read_retries(
+      lambda: list(
           _iter_gaql_query_attempt(
               query=query,
               customer_id=customer_id,
               login_customer_id=login_customer_id,
           )
       )
-    except GoogleAdsException as e:
-      if attempt == 2 or not _is_retryable_google_ads_error(e):
-        raise ToolError(_format_google_ads_error(e)) from e
-      time.sleep(2**attempt)
-
-  return []
+  )
 
 
 def run_gaql_query_snapshot(

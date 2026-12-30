@@ -12,30 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The server for the Google Ads API MCP."""
+"""Serves the five tools over streamable HTTP."""
 
 import os
+import signal
+import sys
 from urllib.parse import urlparse
+import weakref
 
-from ads_mcp.coordinator import mcp_server
-from ads_mcp.registry import TOOL_MODULES
+from ads_mcp.compact import app as compact_app
+from ads_mcp.compact import tools
 from ads_mcp.tools import api
 from ads_mcp.diagnostics import enable_diagnostics
 from ads_mcp.scripts.generate_views import refresh_view_docs_for_startup
 
 import dotenv
 import fastmcp
+from fastmcp import FastMCP
 from fastmcp.server.auth.redirect_validation import DEFAULT_LOCALHOST_PATTERNS
 from fastmcp.server.auth.providers.google import GoogleProvider
 from fastmcp.server.auth.providers.google import GoogleTokenVerifier
+from fastmcp.server.dependencies import get_context
 from fastmcp.server.event_store import EventStore
 from fastmcp.server.middleware.ping import PingMiddleware
+from mcp.server.session import ServerSession
 import uvicorn
 
 dotenv.load_dotenv()
 
-
-tools = TOOL_MODULES
+# Results and unconfirmed changes belong to one client and go away with it.
+_SESSIONS: weakref.WeakKeyDictionary[ServerSession, tools.Session] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _parse_csv_env(env_var: str) -> list[str] | None:
@@ -135,17 +143,17 @@ def _get_positive_int_env(
   return parsed_value
 
 
-def _ensure_ping_middleware() -> None:
+def _ensure_ping_middleware(server: FastMCP) -> None:
   """Adds a single PingMiddleware instance for streamable-http sessions."""
   interval_ms = _get_positive_int_env(
       "FASTMCP_SERVER_PING_INTERVAL_MS", default=30000
   )
-  for middleware in mcp_server.middleware:
+  for middleware in server.middleware:
     if isinstance(middleware, PingMiddleware):
       middleware.interval_ms = interval_ms
       return
 
-  mcp_server.add_middleware(PingMiddleware(interval_ms=interval_ms))
+  server.add_middleware(PingMiddleware(interval_ms=interval_ms))
 
 
 def _get_retry_interval_ms() -> int | None:
@@ -153,10 +161,10 @@ def _get_retry_interval_ms() -> int | None:
   return _get_positive_int_env("FASTMCP_STREAMABLE_HTTP_RETRY_INTERVAL_MS")
 
 
-def _build_streamable_http_app():
+def _build_streamable_http_app(server: FastMCP):
   """Builds a resumable streamable-http app with compact defaults."""
-  _ensure_ping_middleware()
-  return mcp_server.http_app(
+  _ensure_ping_middleware(server)
+  return server.http_app(
       transport="streamable-http",
       event_store=EventStore(),
       retry_interval=_get_retry_interval_ms(),
@@ -177,15 +185,31 @@ def _serve_streamable_http_app(app) -> None:
   uvicorn.Server(config).run()
 
 
-def main():
-  """Initializes and runs the MCP server."""
-  enable_diagnostics(mcp_server, "streamable-http")
+def run(server: FastMCP) -> None:
+  """Initializes a server and serves it over streamable HTTP."""
+  enable_diagnostics(server, "streamable-http")
   refresh_view_docs_for_startup()  # Check and update docs resource
   api.get_ads_client()  # Check Google Ads credentials
-  mcp_server.auth = _build_auth_provider()
+  server.auth = _build_auth_provider()
   print("mcp server starting...")
-  app = _build_streamable_http_app()
+  app = _build_streamable_http_app(server)
   _serve_streamable_http_app(app)
+
+
+def _session() -> tools.Session:
+  """Returns the data of the client whose request is being answered."""
+  client = get_context().session
+  if client not in _SESSIONS:
+    _SESSIONS[client] = tools.Session()
+  return _SESSIONS[client]
+
+
+def main():
+  """Initializes and runs the MCP server."""
+  # Once it has shut down, uvicorn repeats the signal that stopped it. By
+  # default that would end the process before the saved results are deleted.
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+  run(compact_app.build(_session))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from google.auth.exceptions import RefreshError
 import pytest
 import requests
 
-from ads_mcp import server
+from ads_mcp import legacy
 from ads_mcp.tools import videos
 
 CUSTOMER_ID = "1234567890"
@@ -410,7 +410,7 @@ async def test_mcp_rejects_coerced_scalars_before_clients(
       "title": "Video",
       **overrides,
   }
-  async with Client(server.mcp_server) as client:
+  async with Client(legacy.mcp_server) as client:
     await client.call_tool("unlock_mutation_tools", {})
     with pytest.raises(ToolError):
       if dispatch == "direct":
@@ -433,7 +433,7 @@ async def test_mcp_upload_requires_session_unlock_and_keeps_status_read_visible(
       "file_path": str(upload_env.path),
       "title": "Video",
   }
-  async with Client(server.mcp_server) as client:
+  async with Client(legacy.mcp_server) as client:
     visible = {tool.name for tool in await client.list_tools()}
     assert "upload_youtube_video" not in visible
     assert "get_youtube_video_upload" in visible

@@ -6,7 +6,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 import pytest
 
-from ads_mcp import server
+from ads_mcp import legacy
 from ads_mcp.tools import api
 from ads_mcp.tools import audiences
 from ads_mcp.tools import changes
@@ -25,7 +25,7 @@ async def test_status_only_change_types_get_actionable_tool_error(
       "lookback_days": 7,
   }
   with mock.patch.object(changes, "_account_today") as calendar:
-    async with Client(server.mcp_server) as client:
+    async with Client(legacy.mcp_server) as client:
       with pytest.raises(ToolError) as error:
         if dispatch == "direct":
           await client.call_tool("list_change_events", arguments)

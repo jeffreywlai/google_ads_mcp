@@ -5,10 +5,11 @@ The **Google Ads MCP Server** is a Python implementation of the Model Context Pr
 
 It exposes several MCP tools and resources:
 *   **Tools:**
-    *   `execute_gaql`: Execute Google Ads Query Language queries.
-    *   `list_accessible_accounts`: List accessible customer IDs.
-    *   `get_gaql_doc`: Retrieve GAQL grammar documentation.
-    *   `get_reporting_view_doc`: Retrieve documentation for specific reporting views (e.g., campaign, ad_group).
+    *   `gaql`: Run Google Ads Query Language queries and, optionally, SQL over their rows.
+    *   `describe`: Look up fields and request shapes, and find a ready-made tool from a few words.
+    *   `call`: Run a ready-made tool by name, or another API method.
+    *   `mutate`: Have Google check a change without applying it.
+    *   `apply`: Make a change that `mutate` or `call` prepared.
 *   **Resources:**
     *   `resource://Google_Ads_Query_Language`: GAQL guide.
     *   `resource://Google_Ads_API_Reporting_Views`: Overview of reporting views.
@@ -28,9 +29,10 @@ It exposes several MCP tools and resources:
 
 ## Project Structure
 *   `ads_mcp/`: Main source code directory.
-    *   `server.py`: Entry point for the MCP server.
-    *   `coordinator.py`: Server coordinator logic.
-    *   `tools/`: Specific MCP tools implementation.
+    *   `stdio.py`, `server.py`: Entry points for stdio and HTTP.
+    *   `compact/`: The five tools.
+    *   `legacy.py`, `coordinator.py`: Fallback server that lists every ready-made tool.
+    *   `tools/`: Ready-made tools, which `call` runs.
         *   `api.py`: Tools for direct interaction with Google Ads API (e.g., executing GAQL).
         *   `docs.py`: Documentation tools exposing `context/` files.
     *   `context/`: Context resources.

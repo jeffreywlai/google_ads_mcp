@@ -33,30 +33,29 @@ import pytest
     "ads_mcp.server._build_auth_provider", return_value="auth-provider"
 )
 @mock.patch("ads_mcp.server.api")
-@mock.patch("ads_mcp.server.mcp_server")
 @mock.patch("ads_mcp.server.refresh_view_docs_for_startup")
-def test_main(
+def test_run(
     mock_refresh_views,
-    mock_mcp_server,
     mock_api,
     mock_build_auth_provider,
     mock_build_app,
     mock_serve_app,
     mock_print,
 ):
-  """Tests main function."""
-  server.main()
+  """Tests how a server is set up before it is served."""
+  mock_mcp_server = mock.Mock()
+  server.run(mock_mcp_server)
 
   mock_refresh_views.assert_called_once_with()
   mock_api.get_ads_client.assert_called_once()
   mock_build_auth_provider.assert_called_once_with()
   assert mock_mcp_server.auth == "auth-provider"
-  mock_build_app.assert_called_once_with()
+  mock_build_app.assert_called_once_with(mock_mcp_server)
   mock_serve_app.assert_called_once_with("app")
   mock_print.assert_called_once_with("mcp server starting...")
 
 
-def test_main_continues_when_view_update_returns_404(caplog):
+def test_run_continues_when_view_update_returns_404(caplog):
   """A documentation HTTP error does not block the HTTP server."""
   request = httpx.Request("GET", "https://example.test/missing.json")
   response = httpx.Response(404, request=request)
@@ -76,7 +75,7 @@ def test_main_continues_when_view_update_returns_404(caplog):
       ),
       mock.patch("ads_mcp.server._serve_streamable_http_app") as mock_serve,
   ):
-    server.main()
+    server.run(mock.Mock())
 
   mock_api.get_ads_client.assert_called_once_with()
   mock_serve.assert_called_once_with("app")
@@ -253,7 +252,6 @@ def test_build_auth_provider_rejects_empty_explicit_allowlist():
     server._build_auth_provider()
 
 
-@mock.patch("ads_mcp.server.mcp_server")
 @mock.patch("ads_mcp.server.EventStore", return_value="event-store")
 @mock.patch("ads_mcp.server._ensure_ping_middleware")
 @mock.patch.dict(
@@ -264,35 +262,34 @@ def test_build_auth_provider_rejects_empty_explicit_allowlist():
 def test_build_streamable_http_app_uses_resumable_http_defaults(
     mock_ensure_ping_middleware,
     mock_event_store,
-    mock_mcp_server,
 ):
   """Builds streamable-http apps with EventStore-backed resumability."""
-  mock_mcp_server.http_app.return_value = "app"
+  mcp_server = mock.Mock()
+  mcp_server.http_app.return_value = "app"
 
-  assert server._build_streamable_http_app() == "app"
+  assert server._build_streamable_http_app(mcp_server) == "app"
 
-  mock_ensure_ping_middleware.assert_called_once_with()
+  mock_ensure_ping_middleware.assert_called_once_with(mcp_server)
   mock_event_store.assert_called_once_with()
-  mock_mcp_server.http_app.assert_called_once_with(
+  mcp_server.http_app.assert_called_once_with(
       transport="streamable-http",
       event_store="event-store",
       retry_interval=2500,
   )
 
 
-@mock.patch("ads_mcp.server.mcp_server")
-def test_ensure_ping_middleware_dedupes_existing_instance(mock_mcp_server):
+def test_ensure_ping_middleware_dedupes_existing_instance():
   """Reuses the existing PingMiddleware instead of adding duplicates."""
   existing = PingMiddleware(interval_ms=1000)
-  mock_mcp_server.middleware = [existing]
+  mcp_server = mock.Mock(middleware=[existing])
 
   with mock.patch.dict(
       os.environ, {"FASTMCP_SERVER_PING_INTERVAL_MS": "45000"}, clear=True
   ):
-    server._ensure_ping_middleware()
+    server._ensure_ping_middleware(mcp_server)
 
   assert existing.interval_ms == 45000
-  mock_mcp_server.add_middleware.assert_not_called()
+  mcp_server.add_middleware.assert_not_called()
 
 
 def test_ensure_ping_middleware_rejects_invalid_interval():
@@ -301,7 +298,7 @@ def test_ensure_ping_middleware_rejects_invalid_interval():
       os.environ, {"FASTMCP_SERVER_PING_INTERVAL_MS": "abc"}, clear=True
   ):
     with pytest.raises(ValueError, match="FASTMCP_SERVER_PING_INTERVAL_MS"):
-      server._ensure_ping_middleware()
+      server._ensure_ping_middleware(mock.Mock(middleware=[]))
 
 
 def test_get_retry_interval_ms_rejects_invalid_interval():
