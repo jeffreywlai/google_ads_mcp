@@ -26,6 +26,7 @@ from ads_mcp.tools._gaql import quote_int_values
 from ads_mcp.tools._gaql import segments_date_condition
 from ads_mcp.tools._gaql import validate_limit
 from ads_mcp.tools.api import build_paginated_list_response
+from ads_mcp.tools.api import OmittedRows
 from ads_mcp.tools.api import run_gaql_query_page
 
 performance_max_tool = ads_read_tool(mcp, tags={"performance_max"})
@@ -60,8 +61,9 @@ def list_asset_group_assets(
       campaign_ids: Optional campaign IDs to filter to.
       asset_group_id: Optional single asset group ID filter.
       asset_group_ids: Optional asset group IDs to filter to.
-      date_range: Optional GAQL date range used for conversion metrics.
-          Leave unset to list linked assets regardless of recent activity.
+      date_range: Optional GAQL date range for the conversion metrics, which
+          cover all time by default. Every linked asset is listed either way,
+          with zeros if it had no conversions.
       limit: Maximum number of rows to return. The token-safe default is 25.
       page_token: Token for the next page of results.
       login_customer_id: Optional manager account ID.
@@ -78,8 +80,6 @@ def list_asset_group_assets(
   )
 
   where_conditions = ["asset_group_asset.status != REMOVED"]
-  if date_range:
-    where_conditions.append(segments_date_condition(date_range))
   if campaign_ids:
     campaign_id_values = quote_int_values(campaign_ids, "campaign_ids")
     where_conditions.append(f"campaign.id IN ({campaign_id_values})")
@@ -105,9 +105,6 @@ def list_asset_group_assets(
       "asset_group_asset.field_type",
       "asset_group_asset.primary_status",
       "asset_group_asset.status",
-      "metrics.conversions",
-      "metrics.conversions_value",
-      "metrics.value_per_conversion",
   ]
   if include_primary_status_details:
     select_fields.insert(
@@ -115,13 +112,31 @@ def list_asset_group_assets(
         "asset_group_asset.primary_status_details",
     )
 
-  query = f"""
+  link_order = (
+      "campaign.id, asset_group.id, asset.id, asset_group_asset.field_type"
+  )
+  # When a query uses campaign fields, Google leaves out every link whose
+  # metrics are all zero. A second query without metrics finds those.
+  links_query = f"""
       SELECT
         {", ".join(select_fields)}
       FROM asset_group_asset
       {build_where_clause(where_conditions)}
-      ORDER BY metrics.conversions DESC, campaign.id, asset_group.id,
-        asset.id, asset_group_asset.field_type
+      ORDER BY {link_order}
+  """
+  metrics = [
+      "metrics.conversions",
+      "metrics.conversions_value",
+      "metrics.value_per_conversion",
+  ]
+  if date_range:
+    where_conditions.append(segments_date_condition(date_range))
+  query = f"""
+      SELECT
+        {", ".join(select_fields + metrics)}
+      FROM asset_group_asset
+      {build_where_clause(where_conditions)}
+      ORDER BY metrics.conversions DESC, {link_order}
   """
   page = run_gaql_query_page(
       query=query,
@@ -129,6 +144,15 @@ def list_asset_group_assets(
       page_size=limit,
       page_token=page_token,
       login_customer_id=login_customer_id,
+      omitted_rows=OmittedRows(
+          query=links_query,
+          key_fields=(
+              "asset_group.id",
+              "asset.id",
+              "asset_group_asset.field_type",
+          ),
+          values=dict.fromkeys(metrics, 0.0),
+      ),
   )
   result = build_paginated_list_response(
       "asset_group_assets",

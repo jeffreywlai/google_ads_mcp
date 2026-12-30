@@ -25,6 +25,7 @@ from contextvars import ContextVar
 import csv
 import ctypes
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
 import difflib
@@ -2431,12 +2432,26 @@ def _refresh_page_snapshot_size_unlocked(
   _enforce_page_cache_bounds_unlocked(query_key[0], group_id)
 
 
+@dataclass(frozen=True)
+class OmittedRows:
+  """A second query, for the rows that Google leaves out of a first one.
+
+  Its rows follow those of the first query, except the ones that `key_fields`
+  show to be there already. `values` fills the columns it does not select.
+  """
+
+  query: str
+  key_fields: tuple[str, ...]
+  values: dict[str, Any]
+
+
 def _get_or_build_page_snapshot(
     query_key: _PagedQueryCacheKey,
     query: str,
     customer_id: str,
     login_customer_id: str | None,
     row_sort_fields: tuple[str, ...] | None,
+    omitted_rows: OmittedRows | None = None,
 ) -> tuple[
     str,
     _SpooledGaqlSnapshot,
@@ -2470,6 +2485,7 @@ def _get_or_build_page_snapshot(
         customer_id=customer_id,
         login_customer_id=login_customer_id,
         row_sort_fields=row_sort_fields,
+        omitted_rows=omitted_rows,
     )
     snapshot_id = uuid.uuid4().hex
   except BaseException as exc:
@@ -3289,12 +3305,32 @@ def _iter_gaql_query_attempt(
     yield from _iter_batch_dicts(batch)
 
 
+def _iter_rows_and_omitted_rows(
+    query: str,
+    omitted_rows: OmittedRows,
+    customer_id: str,
+    login_customer_id: str | None,
+) -> Iterator[dict[str, Any]]:
+  """Yields one attempt's rows, then those Google left out of the query."""
+  row_key = operator.itemgetter(*omitted_rows.key_fields)
+  listed = set()
+  for row in _iter_gaql_query_attempt(query, customer_id, login_customer_id):
+    listed.add(row_key(row))
+    yield row
+  for row in _iter_gaql_query_attempt(
+      omitted_rows.query, customer_id, login_customer_id
+  ):
+    if row_key(row) not in listed:
+      yield row | omitted_rows.values
+
+
 def _build_spooled_gaql_snapshot(
     query: str,
     customer_id: str,
     login_customer_id: str | None,
     row_sort_fields: tuple[str, ...] | None,
     source_rows: list[dict[str, Any]] | None = None,
+    omitted_rows: OmittedRows | None = None,
 ) -> _SpooledGaqlSnapshot:
   """Streams one retry-safe exact GAQL snapshot into an internal SQLite DB."""
   descriptor, file_path = tempfile.mkstemp(
@@ -3345,15 +3381,18 @@ def _build_spooled_gaql_snapshot(
         columns.clear()
         seen_columns.clear()
         try:
-          rows = (
-              _iter_gaql_query_attempt(
-                  query=query,
-                  customer_id=customer_id,
-                  login_customer_id=login_customer_id,
-              )
-              if source_rows is None
-              else source_rows
-          )
+          if source_rows is not None:
+            rows = source_rows
+          elif omitted_rows is not None:
+            rows = _iter_rows_and_omitted_rows(
+                query, omitted_rows, customer_id, login_customer_id
+            )
+          else:
+            rows = _iter_gaql_query_attempt(
+                query=query,
+                customer_id=customer_id,
+                login_customer_id=login_customer_id,
+            )
           for row in rows:
             for column in row:
               if column not in seen_columns:
@@ -3477,6 +3516,7 @@ def run_gaql_query_page(
     login_customer_id: str | None = None,
     row_sort_fields: tuple[str, ...] | None = None,
     query_metadata: dict[str, Any] | None = None,
+    omitted_rows: OmittedRows | None = None,
 ) -> dict[str, Any]:
   """Executes a GAQL query and slices the results into stable pages.
 
@@ -3486,7 +3526,7 @@ def run_gaql_query_page(
   full-data access. Continuation and export tokens refer to the same immutable
   result snapshot. Tokens expire after 15 minutes or normal bounded-LRU
   eviction; callers receive a restart hint rather than rows from a different
-  result snapshot.
+  result snapshot. Pass `omitted_rows` if the query cannot return every row.
   """
   requested_page_size = page_size
   page_size = applied_inline_page_size(requested_page_size)
@@ -3500,10 +3540,12 @@ def run_gaql_query_page(
         "the same limit/page_size used for the first page, or restart without "
         "page_token."
     )
+  # A plain run of the same query has fewer rows, so it must not share these.
+  identity = f"{query}\n{omitted_rows}" if omitted_rows else query
   query_key = _page_cache_key(
-      json.dumps([query, query_metadata], sort_keys=True)
+      json.dumps([identity, query_metadata], sort_keys=True)
       if query_metadata
-      else query,
+      else identity,
       customer_id,
       login_customer_id,
       row_sort_fields,
@@ -3539,6 +3581,7 @@ def run_gaql_query_page(
         customer_id,
         login_customer_id,
         row_sort_fields,
+        omitted_rows,
     )
   try:
     if not requested_snapshot_id and query_metadata:

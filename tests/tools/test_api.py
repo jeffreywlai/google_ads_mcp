@@ -790,6 +790,101 @@ def test_spooled_snapshot_retry_discards_partial_first_attempt():
   mock_sleep.assert_called_once_with(1)
 
 
+def test_omitted_rows_retry_restarts_both_queries():
+  transient_error = _google_ads_exception("internal_error: INTERNAL_ERROR")
+  attempts = []
+
+  def _read(query, customer_id, login_customer_id=None):
+    del customer_id, login_customer_id
+    attempts.append(query)
+    yield {"asset.id": "1"}
+    if query == "second" and attempts.count("second") == 1:
+      raise transient_error
+    if query == "second":
+      yield {"asset.id": "2"}
+
+  with (
+      mock.patch.object(api, "_iter_gaql_query_attempt", _read),
+      mock.patch.object(api.time, "sleep"),
+  ):
+    page = api.run_gaql_query_page(
+        "first",
+        "123",
+        page_size=10,
+        omitted_rows=api.OmittedRows("second", ("asset.id",), {"clicks": 0}),
+    )
+
+  assert page["rows"] == [{"asset.id": "1"}, {"asset.id": "2", "clicks": 0}]
+  assert attempts == ["first", "second", "first", "second"]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        None,
+        api.OmittedRows("third", ("asset.id",), {"clicks": 0}),
+        api.OmittedRows("second", ("clicks",), {"clicks": 0}),
+        api.OmittedRows("second", ("asset.id",), {"clicks": None}),
+    ],
+)
+def test_results_with_other_omitted_rows_are_not_shared(other):
+  with mock.patch.object(
+      api,
+      "_iter_gaql_query_attempt",
+      side_effect=lambda query, *_: iter([{"asset.id": query}]),
+  ):
+    page = api.run_gaql_query_page(
+        "first",
+        "123",
+        page_size=1,
+        omitted_rows=api.OmittedRows("second", ("asset.id",), {"clicks": 0}),
+    )
+
+    with pytest.raises(ToolError, match="page_token"):
+      api.run_gaql_query_page(
+          "first",
+          "123",
+          page_size=1,
+          page_token=page["next_page_token"],
+          omitted_rows=other,
+      )
+
+
+def test_omitted_rows_stream_to_disk():
+  """An account with many rows must not have to fit in memory."""
+
+  class _Row(dict):
+    alive = 0
+    most_alive = 0
+
+    def __init__(self, *args):
+      super().__init__(*args)
+      _Row.alive += 1
+      _Row.most_alive = max(_Row.most_alive, _Row.alive)
+
+    def __or__(self, other):
+      return _Row({**self, **other})
+
+    def __del__(self):
+      _Row.alive -= 1
+
+  def _read(query, customer_id, login_customer_id=None):
+    del customer_id, login_customer_id
+    for number in range(100):
+      yield _Row({"asset.id": f"{query} {number}"})
+
+  with mock.patch.object(api, "_iter_gaql_query_attempt", _read):
+    page = api.run_gaql_query_page(
+        "first",
+        "123",
+        page_size=1,
+        omitted_rows=api.OmittedRows("second", ("asset.id",), {}),
+    )
+
+  assert page["total_results_count"] == 200
+  assert _Row.most_alive < 10
+
+
 def test_failed_spooled_snapshot_build_removes_internal_file(tmp_path):
   spool_path = tmp_path / "failed-snapshot.sqlite3"
   descriptor = os.open(spool_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
