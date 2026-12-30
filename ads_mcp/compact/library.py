@@ -14,6 +14,9 @@ from fastmcp.tools.tool import ToolResult
 
 from ads_mcp import registry  # pylint: disable=unused-import
 from ads_mcp.coordinator import mcp_server
+from ads_mcp.coordinator import SEARCH
+from ads_mcp.routing import resolve_intent
+from ads_mcp.tooling import compact_search_result_serializer
 from ads_mcp.tooling import CONTROL_TAG
 from ads_mcp.tooling import MUTATE_TAG
 
@@ -33,13 +36,15 @@ def find(name: str) -> Tool | None:
   return asyncio.run(_TOOLS.get_tool(name))
 
 
+def _all_tools() -> list[Tool]:
+  """Returns every tool that call runs."""
+  tools = asyncio.run(_TOOLS.list_tools())
+  return [tool for tool in tools if CONTROL_TAG not in tool.tags]
+
+
 def names() -> list[str]:
   """Lists every tool that call runs."""
-  return sorted(
-      tool.name
-      for tool in asyncio.run(_TOOLS.list_tools())
-      if CONTROL_TAG not in tool.tags
-  )
+  return sorted(tool.name for tool in _all_tools())
 
 
 def changes_something(tool: Tool, arguments: dict[str, Any]) -> bool:
@@ -85,10 +90,14 @@ def describe(tool: Tool) -> str:
 
 
 def search(words: str) -> str:
-  """Finds tools by what they do."""
-  reply = asyncio.run(mcp_server.call_tool("search_tools", {"query": words}))
+  """Finds tools by what they do.
+
+  Unlike the legacy server's search, this hides no tool that changes something,
+  because call holds it until apply.
+  """
+  found = SEARCH.find(_all_tools(), words, resolve_intent(words))
   lines = ["Tools for call:"]
-  for tool in reply.structured_content["result"]:
+  for tool in compact_search_result_serializer(asyncio.run(found)):
     arguments = tool.get("required_args", []) + [
         f"[{name}]" for name in tool.get("optional_args", [])
     ]

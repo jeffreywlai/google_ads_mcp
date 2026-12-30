@@ -287,5 +287,24 @@ def test_words_find_a_tool_and_never_ask_to_unlock():
   assert "lock" not in text
 
 
+@pytest.mark.parametrize("name", library.names())
+def test_every_tool_is_found_by_its_own_description(name):
+  summary = library.find(name).description.split(".")[0]
+  assert f"\n{name}(" in _ok("describe", names=[summary])
+
+
+@pytest.mark.parametrize(
+    "words,name",
+    [
+        ("add keywords to a shared negative list", "add_shared_set_keywords"),
+        ("create a new negative keyword list", "create_shared_set"),
+        ("attach a negative list", "attach_shared_set_to_campaign"),
+        ("remove keywords from a shared list", "remove_shared_set_keywords"),
+    ],
+)
+def test_a_list_can_be_changed_and_not_only_listed(words, name):
+  assert f"\n{name}(" in _ok("describe", names=[words])
+
+
 def test_an_unknown_tool_points_to_the_search():
   assert "few words" in _error("call", method="list_everything")
