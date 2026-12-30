@@ -28,6 +28,7 @@ from fastmcp.server.transforms.visibility import Visibility
 from fastmcp.tools.tool import Tool
 
 from ads_mcp.routing import resolve_intent
+from ads_mcp.routing import RoutingDecision
 from ads_mcp.tooling import MUTATE_TAG
 from ads_mcp.tooling import compact_search_result_serializer
 
@@ -57,6 +58,15 @@ _SEARCH_TOOL_OUTPUT_SCHEMA = {
     "required": ["result"],
     "x-fastmcp-wrap-result": True,
 }
+
+
+def _intended_tools(
+    decision: RoutingDecision, tools: Sequence[Tool]
+) -> list[str]:
+  """Names those of the tools that a query's intent calls for, in order."""
+  names = {tool.name for tool in tools}
+  targets = decision.preferred_targets or (decision.target,)
+  return [target for target in targets if target in names]
 
 
 def _prioritize_search_tools(
@@ -128,22 +138,10 @@ class NonMutationVisibleSearchTransform(BM25SearchTransform):
             for tool in visible_tools
             if MUTATE_TAG not in set(tool.tags or [])
         ]
-      results = await transform._search(  # pylint: disable=protected-access
-          visible_tools, query
-      )
-      preferred_targets = decision.preferred_targets or (
-          (decision.target,) if decision.target else ()
-      )
-      visible_target_count = sum(
-          tool.name in preferred_targets for tool in visible_tools
-      )
-      if preferred_targets and visible_target_count:
-        results = _prioritize_search_tools(
-            preferred_targets,
-            visible_tools,
-            results,
-        )[: max(visible_target_count, len(results))]
-      elif decision.requires_mutation_visibility:
+      results = await transform.find(visible_tools, query, decision)
+      if decision.requires_mutation_visibility and not _intended_tools(
+          decision, visible_tools
+      ):
         results = []
       if decision.excluded_tools:
         results = [
@@ -171,6 +169,15 @@ class NonMutationVisibleSearchTransform(BM25SearchTransform):
         name=self._search_tool_name,
         output_schema=_SEARCH_TOOL_OUTPUT_SCHEMA,
     )
+
+  async def find(
+      self, tools: Sequence[Tool], query: str, decision: RoutingDecision
+  ) -> list[Tool]:
+    """Ranks tools for a query, those that its intent calls for first."""
+    results = await self._search(tools, query)
+    intended = _intended_tools(decision, tools)
+    ranked = _prioritize_search_tools(intended, tools, results)
+    return ranked[: max(len(intended), len(results))]
 
   async def transform_tools(self, tools: Sequence[Tool]) -> Sequence[Tool]:
     if await _mutation_tools_unlocked():
@@ -220,6 +227,11 @@ class NonMutationVisibleSearchTransform(BM25SearchTransform):
     ]
 
 
+SEARCH = NonMutationVisibleSearchTransform(
+    max_results=8,
+    search_result_serializer=compact_search_result_serializer,
+)
+
 mcp_server = FastMCP(
     name="Google Ads API",
     # Claude Code drops everything past 2,048 characters. Leave details that a
@@ -260,12 +272,7 @@ mcp_server = FastMCP(
     ),
     mask_error_details=False,
     client_log_level="error",
-    transforms=[
-        NonMutationVisibleSearchTransform(
-            max_results=8,
-            search_result_serializer=compact_search_result_serializer,
-        )
-    ],
+    transforms=[SEARCH],
 )
 
 mcp_server.disable(tags={MUTATE_TAG}, components={"tool"})
