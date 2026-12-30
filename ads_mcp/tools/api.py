@@ -1463,9 +1463,9 @@ def _native_columns(row_descriptor: Any, paths: tuple[str, ...]) -> dict[
 ]:
   """Maps scalar and enum columns to how they are read.
 
-  Each has a protobuf getter, the names of an enum, and the path of a number
-  that Google can leave out. Repeated, message, and presence-sensitive lift
-  columns are left out because they need _extract_gaql_field_value.
+  Each has a protobuf getter, the names of an enum, and for a number the path
+  that shows whether Google sent it. Repeated, message, and presence-sensitive
+  lift columns are left out because they need _extract_gaql_field_value.
   """
   columns = {}
   for path in paths:
@@ -1488,8 +1488,9 @@ def _native_columns(row_descriptor: Any, paths: tuple[str, ...]) -> dict[
             {value.number: value.name for value in field.enum_type.values}
             if field.enum_type
             else None,
-            tuple(native_names)
-            if field.cpp_type in _NUMBER_TYPES and field.has_presence
+            # Without presence of its own, a number is missing with its parent.
+            tuple(native_names if field.has_presence else native_names[:-1])
+            if field.cpp_type in _NUMBER_TYPES
             else None,
         )
   return columns

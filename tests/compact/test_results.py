@@ -196,7 +196,13 @@ def test_a_preview_keeps_to_a_smaller_limit():
 
 @pytest.mark.parametrize(
     "pattern,matches",
-    [(r"(\w+\s*)+$", None), (r"^\S+(\s+\S+){3,}$", 1), (r"(suit|shirt)s?", 1)],
+    [
+        (r"(\w+\s*)+$", None),
+        (r"^(((a+)+)+)+$", None),
+        (r"(x+x+)+y", None),
+        (r"^\S+(\s+\S+){3,}$", 1),
+        (r"(suit|shirt)s?", 1),
+    ],
 )
 def test_only_patterns_that_could_hang_the_server_are_refused(
     pattern, matches

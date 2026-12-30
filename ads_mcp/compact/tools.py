@@ -304,8 +304,13 @@ def _render_response(session: Session, pages: Iterable[proto.Message]) -> str:
       parts.append(f"Besides {lists[0]}: {text[: results.INLINE_CHARS]}")
   rows = [_flat(row) for row in rows]
   columns = list(dict.fromkeys(name for row in rows for name in row))
-  if not columns:  # Rejected items have empty results.
-    parts.append(f"{lists[0]}: {len(rows)}, all empty.")
+  if not columns:
+    # Rejected items have empty results.
+    parts.append(
+        f"{lists[0]}: {len(rows)}, all empty."
+        if lists
+        else "Google returned an empty response."
+    )
     return "\n".join(parts)
   table = [tuple(row.get(name) for name in columns) for row in rows]
   result = session.store.save(session.store.new_name(), columns, [table])

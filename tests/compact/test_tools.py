@@ -13,6 +13,7 @@ from google.ads.googleads.v25.services.types.conversion_upload_service import Up
 from google.ads.googleads.v25.services.types.customer_service import ListAccessibleCustomersResponse
 from google.ads.googleads.v25.services.types.google_ads_service import MutateGoogleAdsResponse
 from google.ads.googleads.v25.services.types.google_ads_service import SearchGoogleAdsStreamResponse
+from google.ads.googleads.v25.services.types.keyword_plan_idea_service import GenerateKeywordForecastMetricsResponse
 from google.ads.googleads.v25.services.types.keyword_plan_idea_service import GenerateKeywordIdeaResponse
 from google.api_core import exceptions as google_exceptions
 import pytest
@@ -105,6 +106,23 @@ def test_gaql_returns_rows_as_csv(service):
   sent = service.search_stream.call_args.kwargs
   assert sent["customer_id"] == "1234567890"
   assert sent["query"].startswith(_QUERY)
+
+
+def test_a_target_of_another_bidding_strategy_is_missing(service):
+  batch = SearchGoogleAdsStreamResponse()
+  target = "campaign.maximize_conversions.target_cpa_micros"
+  batch.field_mask.paths.append(target)
+  # This number has no presence of its own, only its parent does.
+  for campaign in ({"maximize_conversions": {}}, {"manual_cpc": {}}):
+    batch.results.append({"campaign": campaign})
+  service.search_stream.side_effect = lambda **_: iter([batch])
+  text = _ok(
+      "gaql",
+      customer_id="1",
+      query=f"SELECT {target} FROM campaign",
+      sql=f"SELECT COUNT(*) AS campaigns, COUNT({target}) AS targets FROM t",
+  )
+  assert text.splitlines()[-1] == "2,1"
 
 
 def test_a_missing_number_is_not_a_zero(service):
@@ -622,6 +640,19 @@ def test_a_cut_line_still_shows_which_file_is_replaced():
       },
   )
   assert "output_path: /tmp/report.csv" in _change(text)
+
+
+def test_a_response_with_nothing_in_it_is_said_to_be_empty(service):
+  service.generate_keyword_forecast_metrics.return_value = (
+      GenerateKeywordForecastMetricsResponse(campaign_forecast_metrics={})
+  )
+  text = _ok(
+      "call",
+      customer_id="123",
+      method="KeywordPlanIdeaService.GenerateKeywordForecastMetrics",
+      request={},
+  )
+  assert text == "Google returned an empty response."
 
 
 def test_apply_shows_why_google_rejected_every_operation(service):

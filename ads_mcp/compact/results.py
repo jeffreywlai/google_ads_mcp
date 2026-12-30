@@ -171,19 +171,27 @@ def _quote_fields(sql: str, columns: set[str]) -> str:
   return _SQL_PARTS.sub(quote, sql)
 
 
+def _is_slow(pattern: re.Pattern[str], text: str) -> bool:
+  start = time.thread_time()
+  pattern.search(text)
+  return time.thread_time() - start > 0.02
+
+
 @functools.lru_cache(maxsize=32)
 def _pattern(text: str) -> re.Pattern[str]:
   """Compiles a pattern unless it could run for hours on a single text.
 
-  Python cannot stop a search, and all other calls would wait for it. Nested
-  repeats take over 100 ms for these short texts, other patterns microseconds.
+  Python cannot stop a search, and all other calls would wait for it. With
+  nested repeats, each character that is added multiplies the time, so texts
+  that grow slowly reveal that early. Other patterns take microseconds.
   """
   pattern = re.compile(text)
-  start = time.thread_time()
-  for probe in ("a" * 22, "1" * 22, "a " * 11):
-    pattern.search(f"{probe}!")
-  if time.thread_time() - start > 0.05:
-    raise ValueError("The pattern has nested repeats.")
+  for part in ("a", "1", "a ", *set(re.findall(r"\w", text))):
+    for length in range(1, 23):
+      probe = f"{part * length}!"
+      # A garbage collection can slow one search down, but not the next too.
+      if _is_slow(pattern, probe) and _is_slow(pattern, probe):
+        raise ValueError("The pattern has nested repeats.")
   return pattern
 
 
