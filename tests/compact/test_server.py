@@ -200,15 +200,18 @@ def test_bad_input_does_not_stop_the_server():
   replies = _serve(
       b"{not json",
       b"\n",
+      b"null",
+      [_request("ping", 8)],
+      {"method": "notifications/cancelled"},
       {"jsonrpc": "2.0", "method": "notifications/initialized"},
       {"jsonrpc": "2.0", "id": 9, "result": {}},
       _request("prompts/list", 2),
       _request("ping", 3),
   )
-  assert [reply["id"] for reply in replies] == [None, 2, 3]
-  assert replies[0]["error"]["code"] == -32700
-  assert replies[1]["error"]["code"] == -32601
-  assert replies[2]["result"] == {}
+  assert [reply["id"] for reply in replies] == [None, None, None, 2, 3]
+  codes = [reply["error"]["code"] for reply in replies[:-1]]
+  assert codes == [-32700, -32600, -32600, -32601]
+  assert replies[-1]["result"] == {}
 
 
 def test_a_running_call_blocks_nothing_and_can_be_cancelled(monkeypatch):

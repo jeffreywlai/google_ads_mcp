@@ -45,6 +45,22 @@ def test_sql_uses_gaql_names_with_and_without_an_alias():
   assert _table(result) == ["campaign.name,clicks", "Shoes,3", "Brand,5"]
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "r1 a JOIN r2 campaign ON a.campaign.id = campaign.id",
+        "r1 a, (SELECT id FROM r2) AS campaign WHERE a.campaign.id = campaign.id",
+    ],
+)
+def test_an_alias_can_be_called_like_a_resource(source):
+  tables = {
+      "r1": _save(["campaign.id"], [(1,)]),
+      "r2": _save(["id"], [(2,)]),
+  }
+  result = _STORE.run_sql(f"SELECT COUNT(*) AS n FROM {source}", tables)
+  assert _table(result) == ["n", "0"]
+
+
 def test_sql_leaves_quoted_text_alone():
   table = _save(["campaign.name"], [("campaign.name",), ("other",)])
   result = _STORE.run_sql(
@@ -217,14 +233,20 @@ def test_only_folders_of_dead_servers_are_deleted(tmp_path, monkeypatch):
   monkeypatch.setattr(results.tempfile, "gettempdir", lambda: str(tmp_path))
   with subprocess.Popen([sys.executable, "-c", ""]) as finished:
     pass
-  for owner in (finished.pid, os.getpid()):
-    folder = tmp_path / f"google_ads_mcp_session_{owner}_x"
-    folder.mkdir()
-    (folder / "r1.db").touch()
+  prefix = "google_ads_mcp_session_"
+  dead = f"{prefix}{finished.pid}_ab12_xyz"
+  kept = {
+      f"{prefix}{os.getpid()}_ab12_xyz",
+      # Folders that somebody named like this must not break or vanish.
+      f"{prefix}{finished.pid}_reports",
+      f"{prefix}reports",
+      f"{prefix}{10**30}_ab12_xyz",
+  }
+  for name in (dead, *kept):
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "r1.db").touch()
   results._delete_abandoned()  # pylint: disable=protected-access
-  assert [folder.name for folder in tmp_path.iterdir()] == [
-      f"google_ads_mcp_session_{os.getpid()}_x"
-  ]
+  assert {folder.name for folder in tmp_path.iterdir()} == kept
 
 
 def test_an_interrupted_read_leaves_nothing_behind():

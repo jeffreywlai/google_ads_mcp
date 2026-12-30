@@ -107,6 +107,30 @@ def test_gaql_returns_rows_as_csv(service):
   assert sent["query"].startswith(_QUERY)
 
 
+def test_a_missing_number_is_not_a_zero(service):
+  batch = SearchGoogleAdsStreamResponse()
+  score = "ad_group_criterion.quality_info.quality_score"
+  batch.field_mask.paths.extend([score, "metrics.clicks"])
+  for quality_info in ({"quality_score": 8}, {}, None):
+    batch.results.append(
+        {
+            "ad_group_criterion": {"quality_info": quality_info},
+            "metrics": {"clicks": 0},
+        }
+    )
+  service.search_stream.side_effect = lambda **_: iter([batch])
+  query = f"SELECT {score}, metrics.clicks FROM keyword_view"
+  text = _ok("gaql", customer_id="1", query=query)
+  assert text.splitlines()[2:] == ["8,0", ",0", ",0"]
+  text = _ok(
+      "gaql",
+      customer_id="1",
+      query=query,
+      sql=f"SELECT AVG({score}) AS score, AVG(metrics.clicks) AS clicks FROM t",
+  )
+  assert text.splitlines()[-1] == "8,0"
+
+
 def test_an_empty_result_still_has_its_columns(service):
   service.search_stream.side_effect = lambda **_: iter(())
   text = _ok(
@@ -358,6 +382,21 @@ def test_mutate_checks_first_and_apply_sends_the_same_change_once(service):
 
   assert "already made" in _error("apply", change=change)
   assert len(sent) == 2
+
+
+def test_the_line_of_a_change_shows_texts_as_they_are(service):
+  service.mutate.return_value = MutateGoogleAdsResponse()
+  headline = '{KeyWord:Shirts} 6" \\ more'
+  create = {
+      "ad": {"responsive_search_ad": {"headlines": [{"text": headline}]}}
+  }
+  text = _ok(
+      "mutate",
+      customer_id="123",
+      operations=[{"ad_group_ad_operation": {"create": create}}],
+  )
+  assert f"headlines: [text: {headline}]" in _change(text)
+  _ok("apply", change=_change(text))
 
 
 def test_a_long_change_has_a_line_that_can_be_repeated(service):

@@ -34,6 +34,8 @@ _MAX_KEPT_BYTES = 1024**3
 _SQL_SECONDS = 60
 
 _FOLDER_PREFIX = "google_ads_mcp_session_"
+# The prefix, a process ID, and the eight characters that tempfile adds.
+_FOLDER_NAME = re.compile(rf"{_FOLDER_PREFIX}(\d{{1,9}})_[a-z0-9_]{{8}}")
 
 
 def _delete_abandoned() -> None:
@@ -41,9 +43,11 @@ def _delete_abandoned() -> None:
   if os.name != "posix":
     return  # Elsewhere, os.kill does more than look.
   for folder in pathlib.Path(tempfile.gettempdir()).glob(f"{_FOLDER_PREFIX}*"):
-    owner = folder.name.removeprefix(_FOLDER_PREFIX).partition("_")[0]
+    name = _FOLDER_NAME.fullmatch(folder.name)
+    if not name:
+      continue  # Not made by a server.
     try:
-      os.kill(int(owner), 0)
+      os.kill(int(name[1]), 0)
     except ProcessLookupError:
       shutil.rmtree(folder, ignore_errors=True)
     except PermissionError:
@@ -68,6 +72,10 @@ _SQL_PARTS = re.compile(
     | [A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+
     """,
     re.S | re.X,
+)
+# The alias in FROM t1 a and JOIN t2 AS b, or after a comma or a subquery.
+_ALIAS = re.compile(
+    r"(?:\b(?:FROM|JOIN)\s+\w+|,\s*[rt]\d*|\))\s+(?:AS\s+)?(?=(\w+))", re.I
 )
 _READ_ACTIONS = {
     sqlite3.SQLITE_SELECT,
@@ -142,13 +150,17 @@ def _open(path: str) -> sqlite3.Connection:
 
 def _quote_fields(sql: str, columns: set[str]) -> str:
   """Quotes GAQL field names, which SQL would read as table.column."""
+  aliases = {alias.lower() for alias in _ALIAS.findall(sql)}
 
   def quote(match: re.Match[str]) -> str:
     name = match[0]
-    if name.lower() in columns:
-      return _quoted(name)
     alias, _, field = name.partition(".")
-    if field.lower() in columns:
+    is_column = field.lower() in columns
+    # A table that is called campaign can have a column that is called id.
+    is_aliased = is_column and alias.lower() in aliases
+    if name.lower() in columns and not is_aliased:
+      return _quoted(name)
+    if is_column:
       return f"{alias}.{_quoted(field)}"
     return name
 

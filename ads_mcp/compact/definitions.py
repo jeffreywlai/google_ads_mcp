@@ -75,7 +75,8 @@ t1, t2, ... for a list. Columns keep their GAQL names, for example:
 SELECT campaign.name, SUM(metrics.cost_micros)/1e6 AS cost FROM t GROUP BY 1 \
 ORDER BY 2 DESC LIMIT 20
 Joins, window functions, REGEXP, median() and json_each() (for repeated \
-fields) all work.
+fields) all work. A number that Google has no value for, such as a missing \
+quality score or target, is NULL, not 0.
 
 Each result is also kept for this session under the name in the reply (r1, \
 r2, ...). Ask a follow-up about the same rows by passing only sql. When a \

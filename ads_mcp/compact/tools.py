@@ -108,7 +108,9 @@ def _fetch(
         name,
         first.field_mask.paths or selected,
         (
-            api.iter_batch_values(batch, native.read_field)
+            api.iter_batch_values(
+                batch, native.read_field, missing_numbers_as_none=True
+            )
             for batch in itertools.chain([first], batches)
         ),
     )
@@ -221,6 +223,15 @@ def _send(
     return list(response.pages) if hasattr(response, "pages") else [response]
 
 
+def _plain(value: Any) -> str:
+  """Writes details without JSON's quotes and braces, but texts as they are."""
+  if isinstance(value, dict):
+    return ", ".join(f"{name}: {_plain(item)}" for name, item in value.items())
+  if isinstance(value, list):
+    return f"[{', '.join(map(_plain, value))}]"
+  return value if isinstance(value, str) else json.dumps(value)
+
+
 def _hold(
     session: Session, title: str, details: Any, make: Callable[[], str]
 ) -> str:
@@ -229,10 +240,8 @@ def _hold(
   Whoever approves apply sees only its argument. The line therefore says what
   would change, and apply takes no other wording.
   """
-  # Without quotes and braces, the line is easy to read and to repeat.
-  text = re.sub(r'["{}\\]', "", json.dumps(details, ensure_ascii=False))
   token = secrets.token_hex(4)
-  line = " ".join(f"{token} {title} {text}".split())
+  line = " ".join(f"{token} {title} {_plain(details)}".split())
   if len(line) > _SUMMARY_CHARS:
     line = f"{line[:_SUMMARY_CHARS].rstrip()}..."
   session.pending[token] = _Pending(

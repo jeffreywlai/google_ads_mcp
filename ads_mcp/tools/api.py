@@ -57,6 +57,7 @@ from google.ads.googleads.errors import GoogleAdsException
 from google.ads.googleads.util import get_nested_attr
 from google.ads.googleads.v25.services.services.customer_service import CustomerServiceClient
 from google.ads.googleads.v25.services.services.google_ads_service import GoogleAdsServiceClient
+from google.protobuf.descriptor import FieldDescriptor
 from google.protobuf.field_mask_pb2 import FieldMask
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message as ProtobufMessage
@@ -1402,6 +1403,16 @@ def format_value(value: Any) -> Any:
   return return_value
 
 
+_NUMBER_TYPES = frozenset(
+    (
+        FieldDescriptor.CPPTYPE_INT32,
+        FieldDescriptor.CPPTYPE_INT64,
+        FieldDescriptor.CPPTYPE_UINT32,
+        FieldDescriptor.CPPTYPE_UINT64,
+        FieldDescriptor.CPPTYPE_FLOAT,
+        FieldDescriptor.CPPTYPE_DOUBLE,
+    )
+)
 _LIFT_METRIC_PREFIXES = (
     "absolute_brand_lift",
     "brand_lift_",
@@ -1436,14 +1447,25 @@ def _extract_gaql_field_value(row: Any, field_name: str) -> Any:
   return format_value(get_nested_attr(row, field_name))
 
 
-@functools.lru_cache(maxsize=256)
-def _native_columns(
-    row_descriptor: Any, paths: tuple[str, ...]
-) -> dict[str, tuple[Callable[[Any], Any], dict[int, str] | None]]:
-  """Maps scalar and enum columns to a protobuf getter and enum names.
+def _is_set(message: Any, names: Iterable[str]) -> bool:
+  """Returns whether Google sent the field at the end of a path."""
+  for name in names:
+    if not message.HasField(name):
+      return False
+    message = getattr(message, name)
+  return True
 
-  Repeated, message, and presence-sensitive lift columns are left out because
-  they need _extract_gaql_field_value.
+
+@functools.lru_cache(maxsize=256)
+def _native_columns(row_descriptor: Any, paths: tuple[str, ...]) -> dict[
+    str,
+    tuple[Callable[[Any], Any], dict[int, str] | None, tuple[str, ...] | None],
+]:
+  """Maps scalar and enum columns to how they are read.
+
+  Each has a protobuf getter, the names of an enum, and the path of a number
+  that Google can leave out. Repeated, message, and presence-sensitive lift
+  columns are left out because they need _extract_gaql_field_value.
   """
   columns = {}
   for path in paths:
@@ -1466,6 +1488,9 @@ def _native_columns(
             {value.number: value.name for value in field.enum_type.values}
             if field.enum_type
             else None,
+            tuple(native_names)
+            if field.cpp_type in _NUMBER_TYPES and field.has_presence
+            else None,
         )
   return columns
 
@@ -1473,11 +1498,14 @@ def _native_columns(
 def iter_batch_values(
     batch: Any,
     read_other: Callable[[Any, str], Any] = _extract_gaql_field_value,
+    missing_numbers_as_none: bool = False,
 ) -> Iterator[tuple[Any, ...]]:
   """Yields plain values, reading scalars and enums without proto-plus.
 
   Values follow the order of batch.field_mask.paths. read_other gets a row and
-  a path for the repeated, message and lift columns.
+  a path for the repeated, message and lift columns. A number that Google left
+  out, such as the quality score of a keyword without one, reads as 0 unless
+  missing_numbers_as_none is set.
   """
   paths = tuple(batch.field_mask.paths)
   native_rows = (
@@ -1493,8 +1521,13 @@ def iter_batch_values(
   def read_column(path: str) -> Iterable[Any]:
     if path not in native:
       return (read_other(row, path) for row in rows)
-    getter, names = native[path]
+    getter, names, number = native[path]
     values = map(getter, native_rows)
+    if missing_numbers_as_none and number:
+      return (
+          value if value or _is_set(row, number) else None
+          for value, row in zip(values, native_rows)
+      )
     # Keep the number when Google returns an enum value newer than the SDK.
     return (names.get(v, v) for v in values) if names else values
 

@@ -22,6 +22,7 @@ from ads_mcp.compact import definitions
 # Newest first. Tool-only servers behave the same in all of these.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _PARSE_ERROR = -32700
+_INVALID_REQUEST = -32600
 _METHOD_NOT_FOUND = -32601
 _INTERNAL_ERROR = -32603
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
@@ -135,8 +136,12 @@ def serve(lines: Iterable[bytes], write: Callable[[str], None]) -> None:
       error = {"code": _PARSE_ERROR, "message": "Parse error"}
       send({"id": None, "error": error})
       continue
+    if not isinstance(message, dict):
+      error = {"code": _INVALID_REQUEST, "message": "Invalid Request"}
+      send({"id": None, "error": error})
+      continue
     if message.get("method") == "notifications/cancelled":
-      cancelled.add(message["params"]["requestId"])
+      cancelled.add((message.get("params") or {}).get("requestId"))
     elif "id" not in message or "method" not in message:
       continue
     elif message["method"] in _SLOW_METHODS:
