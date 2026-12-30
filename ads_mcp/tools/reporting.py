@@ -2673,7 +2673,8 @@ def list_video_enhancements(
           ENHANCED_BY_GOOGLE_ADS, UNKNOWN, and UNSPECIFIED.
       campaign_ids: Optional campaign IDs to filter to.
       ad_group_ids: Optional ad group IDs to filter to.
-      date_range: GAQL date range such as LAST_30_DAYS.
+      date_range: GAQL date range such as LAST_30_DAYS. Videos without
+          activity in this range are left out.
       limit: Maximum number of rows to return.
       page_token: Token for the next page of results.
       login_customer_id: Optional manager account ID.
@@ -3719,7 +3720,8 @@ def list_final_url_expansion_assets(
       asset_group_ids: Optional asset group IDs to filter to.
       statuses: Optional final URL expansion asset statuses.
       field_types: Optional final URL expansion field types.
-      date_range: GAQL date range such as LAST_30_DAYS.
+      date_range: GAQL date range such as LAST_30_DAYS. Assets without
+          activity in this range are left out.
       limit: Maximum rows to return.
       page_token: Token for the next page of results.
       login_customer_id: Optional manager account ID.
