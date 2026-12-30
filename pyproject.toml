@@ -54,9 +54,9 @@ dev = [
 
 [project.scripts]
 run-mcp-server = "ads_mcp.stdio:main"
-run-mcp-server-compact = "ads_mcp.compact.server:main"
-run-mcp-server-compact-http = "ads_mcp.compact.http_server:main"
 run-mcp-server-http = "ads_mcp.server:main"
+run-mcp-server-legacy = "ads_mcp.legacy:main"
+run-mcp-server-legacy-http = "ads_mcp.legacy:main_http"
 
 [tool.pyink]
 # Formatting configuration to follow Google style-guide

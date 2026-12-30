@@ -17,10 +17,10 @@ def test_stdio_survives_large_queries_exports_and_validation_error(tmp_path):
   fixture = tmp_path / "offline_server.py"
   fixture.write_text(
       textwrap.dedent("""
-          from ads_mcp import stdio
+          from ads_mcp import legacy
           from ads_mcp.tools import api
 
-          stdio.refresh_view_docs_for_startup = lambda: None
+          legacy.refresh_view_docs_for_startup = lambda: None
           api.get_ads_client = lambda *args, **kwargs: None
           api.get_ads_credential_cache_scope = lambda: "offline-stdio"
           source_calls = 0
@@ -36,11 +36,11 @@ def test_stdio_survives_large_queries_exports_and_validation_error(tmp_path):
 
           api.run_gaql_query = rows
 
-          @stdio.mcp_server.tool(tags={"read"})
+          @legacy.mcp_server.tool(tags={"read"})
           def offline_source_call_count():
             return {"source_calls": source_calls}
 
-          stdio.main()
+          legacy.main()
           """),
       encoding="utf-8",
   )

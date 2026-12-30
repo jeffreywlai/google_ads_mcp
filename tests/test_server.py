@@ -33,19 +33,18 @@ import pytest
     "ads_mcp.server._build_auth_provider", return_value="auth-provider"
 )
 @mock.patch("ads_mcp.server.api")
-@mock.patch("ads_mcp.server.mcp_server")
 @mock.patch("ads_mcp.server.refresh_view_docs_for_startup")
-def test_main(
+def test_run(
     mock_refresh_views,
-    mock_mcp_server,
     mock_api,
     mock_build_auth_provider,
     mock_build_app,
     mock_serve_app,
     mock_print,
 ):
-  """Tests main function."""
-  server.main()
+  """Tests how a server is set up before it is served."""
+  mock_mcp_server = mock.Mock()
+  server.run(mock_mcp_server)
 
   mock_refresh_views.assert_called_once_with()
   mock_api.get_ads_client.assert_called_once()
@@ -56,7 +55,7 @@ def test_main(
   mock_print.assert_called_once_with("mcp server starting...")
 
 
-def test_main_continues_when_view_update_returns_404(caplog):
+def test_run_continues_when_view_update_returns_404(caplog):
   """A documentation HTTP error does not block the HTTP server."""
   request = httpx.Request("GET", "https://example.test/missing.json")
   response = httpx.Response(404, request=request)
@@ -76,7 +75,7 @@ def test_main_continues_when_view_update_returns_404(caplog):
       ),
       mock.patch("ads_mcp.server._serve_streamable_http_app") as mock_serve,
   ):
-    server.main()
+    server.run(mock.Mock())
 
   mock_api.get_ads_client.assert_called_once_with()
   mock_serve.assert_called_once_with("app")

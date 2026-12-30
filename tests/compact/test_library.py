@@ -1,4 +1,4 @@
-"""Nothing the full server can do may be missing from the five tools."""
+"""Nothing the legacy server can do may be missing from the five tools."""
 
 import asyncio
 import json

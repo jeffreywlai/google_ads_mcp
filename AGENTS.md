@@ -17,7 +17,7 @@ uv run pyink --check .
 uv run pylint ads_mcp tests --fail-under=9.5
 uv run pytest -q
 uv run -m ads_mcp.stdio
-uv run -m ads_mcp.compact
+uv run -m ads_mcp.legacy
 run-mcp-server-http
 ```
 
@@ -26,8 +26,12 @@ Do not claim deployment readiness without a green locked install and checks.
 
 ## Structure and tools
 
-- ads_mcp/registry.py is the single public-tool module registry used by both
-  transports. Register new modules there and in tests/test_server_integrity.py.
+- ads_mcp/stdio.py and ads_mcp/server.py (HTTP) serve the five tools in
+  ads_mcp/compact. ads_mcp/legacy.py is the former default, which lists every
+  registered tool; it is only a fallback, so new features go to the five tools.
+- ads_mcp/registry.py is the single registry of ready-made tool modules, used
+  by all servers. Register new modules there and in
+  tests/test_server_integrity.py.
 - ads_mcp/api_version.py deliberately selects API major namespace and minor
   release. SDK 33 provides the v25.2 additions.
 - ads_mcp/tooling.py defines read, remote mutation, local write, local read,
@@ -38,13 +42,13 @@ Do not claim deployment readiness without a green locked install and checks.
   installed service schemas. Validate requests before creating a client.
 - ads_mcp/tools/api.py owns account-scoped clients, centralized errors,
   paging, exports and bounded exact-result delivery.
-- ads_mcp/compact is the opt-in five-tool server. Its call tool runs every
-  registered tool by name (library.py), so a new tool needs no work there.
+- ads_mcp/compact: its call tool runs every registered tool by name
+  (library.py), so a new tool needs no work there.
   tests/compact/test_library.py fails if one becomes unreachable or could
   change something before apply. A check-only argument other than
   validate_only or dry_run has to be added to tools.py.
   Its stdio loop, server.py, loads the SDK only on the first call; keep heavy
-  imports out of it and definitions.py. http_server.py keeps one
+  imports out of it and definitions.py. Over HTTP, ads_mcp/server.py keeps one
   tools.Session per client.
 - ads_mcp/context contains generated field/view compatibility metadata.
   Regenerate after changing views.yaml, API version or MCP package version.

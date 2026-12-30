@@ -11,7 +11,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.providers.addressing import hashed_backend_name
 import pytest
 
-from ads_mcp import server
+from ads_mcp import legacy
 from ads_mcp.tools import campaigns
 
 _MUTATION = "set_campaign_status"
@@ -47,7 +47,7 @@ async def test_locked_mutation_cannot_be_called_through_either_dispatch(
   with mock.patch.object(
       campaigns, "get_ads_client", return_value=ads_client
   ) as get_client:
-    async with Client(server.mcp_server) as client:
+    async with Client(legacy.mcp_server) as client:
       for unlocked in (False, True, False):
         if unlocked:
           await client.call_tool("unlock_mutation_tools", {})
@@ -77,9 +77,9 @@ async def test_locked_mutation_cannot_be_called_through_either_dispatch(
 @pytest.mark.asyncio
 async def test_registered_mutation_does_not_gain_a_hashed_app_alias():
   """Normal Ads tools do not opt into FastMCP's app-only hashed dispatch."""
-  alias = hashed_backend_name(server.mcp_server.name, _MUTATION)
+  alias = hashed_backend_name(legacy.mcp_server.name, _MUTATION)
   with mock.patch.object(campaigns, "get_ads_client") as get_client:
-    async with Client(server.mcp_server) as client:
+    async with Client(legacy.mcp_server) as client:
       for control in ("lock_mutation_tools", "unlock_mutation_tools"):
         await client.call_tool(control, {})
         with pytest.raises(ToolError, match="Unknown tool"):
@@ -95,7 +95,7 @@ async def test_real_stdio_transport_preserves_discovery_and_mutation_lock():
       command=sys.executable,
       args=[
           "-c",
-          "from ads_mcp.stdio import mcp_server; "
+          "from ads_mcp.legacy import mcp_server; "
           "mcp_server.run(transport='stdio', show_banner=False)",
       ],
       cwd=str(Path(__file__).resolve().parents[1]),

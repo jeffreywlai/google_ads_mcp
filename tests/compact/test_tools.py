@@ -454,7 +454,7 @@ def test_a_lost_connection_during_apply_is_not_retried(
   if through == "mutate":
     text = _ok("mutate", customer_id="123", operations=[_PAUSE])
   else:
-    # The full server's own tool has to give the same warning.
+    # The ready-made tool has to give the same warning.
     text = _ok(
         "call",
         method="mutate_ads_resources",

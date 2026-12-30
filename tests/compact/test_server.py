@@ -47,7 +47,7 @@ def test_official_client_can_connect_list_and_call():
   async def check():
     transport = StdioTransport(
         command=sys.executable,
-        args=["-m", "ads_mcp.compact"],
+        args=["-m", "ads_mcp.stdio"],
         env=_ENVIRONMENT,
         cwd=os.getcwd(),
     )
@@ -87,7 +87,7 @@ def test_official_client_can_connect_list_and_call():
   asyncio.run(check())
 
 
-def test_resources_are_those_of_the_full_server():
+def test_resources_are_those_of_the_legacy_server():
   def shown(components):
     return [
         component.model_dump(mode="json", exclude_none=True, exclude={"meta"})
@@ -133,7 +133,7 @@ def test_diagnostics_name_the_ready_made_tool_that_ran():
       "tools/call", name="call", arguments={"method": "get_gaql_doc"}
   )
   with subprocess.Popen(
-      [sys.executable, "-m", "ads_mcp.compact"],
+      [sys.executable, "-m", "ads_mcp.stdio"],
       stdin=subprocess.PIPE,
       stdout=subprocess.PIPE,
       stderr=subprocess.PIPE,

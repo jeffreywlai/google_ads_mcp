@@ -5,7 +5,7 @@
 [![FastMCP 3.4.x](https://img.shields.io/badge/FastMCP-3.4.x-green.svg)](https://github.com/jlowin/fastmcp)
 [![Google Ads API v25.2](https://img.shields.io/badge/Google%20Ads%20API-v25.2-red.svg)](https://developers.google.com/google-ads/api/docs/start)
 
-**A powerful MCP server that bridges LLMs with the Google Ads API — 147 tools for querying, managing, and optimizing your ad accounts through natural language.**
+**A powerful MCP server that bridges LLMs with the Google Ads API — five tools for querying, managing, and optimizing your ad accounts through natural language.**
 
 Targets Google Ads API **25.2** using the `v25` endpoint and Python SDK 33.
 New fields and enums use the existing query tools and strict native resource
@@ -21,11 +21,12 @@ for breaking changes, validation, and the upstream `vertical_ads_item_bid` gap.
 ## ✨ Features
 
 - 📊 **Full GAQL Support** — Run any Google Ads Query Language query with automatic field formatting
-- 🔧 **147 Tools** — Read, write, and manage campaigns, ad groups, ads, keywords, labels, budgets, audiences, and more
+- 🔧 **Five Tools** — Read, write, and manage campaigns, ad groups, ads, keywords, labels, budgets, audiences, and more, with 144 ready-made tools behind them
+- 🧮 **SQL over Results** — Total, rank, bucket, or join the rows of a query in the same call
 - 📖 **Built-in Docs** — GAQL syntax reference, reporting field docs, resource metadata, and a tool guide available as tools
 - 🌐 **Live Release Notes** — Access current Google Ads API release notes as an MCP resource
-- 🔍 **Smart Tool Search** — BM25-powered tool discovery surfaces relevant tools automatically
-- 🔒 **Mutation Safety** — Search describes locked mutation tools; unlock them per-session before calling them
+- 🔍 **Smart Tool Search** — `describe` finds the right ready-made tool from a few words
+- 🔒 **Mutation Safety** — Nothing changes until `apply`, and its argument says what will change
 - 📊 **Curated Reporting** — Device, geographic, impression share, quality scores, conversion goals, search terms, Shopping/cart data, landing pages, audience expansion, video, and placement diagnostics
 - 📄 **Complete, Token-Safe Delivery** — Variable-size reads use stable
   snapshot pagination or exact CSV artifacts; 100-row previews reserve
@@ -47,7 +48,30 @@ for breaking changes, validation, and the upstream `vertical_ads_item_bid` gap.
 - 🩺 **Offline Upload Diagnostics** — Monitor account- and conversion-action-level upload health, alerts, daily summaries, and job summaries
 - 🖥️ **Works Everywhere** — Claude Code, Claude Desktop, Gemini CLI, or any MCP client
 
-## 📋 Available Tools (147)
+## 🧰 The Five Tools
+
+| Tool | What it does |
+|---|---|
+| `gaql` | Runs GAQL queries and, optionally, SQL over their rows |
+| `describe` | Looks up fields and request shapes, and finds a ready-made tool from a few words |
+| `call` | Runs a ready-made tool by its name, or another API method |
+| `mutate` | Has Google check a change without applying it |
+| `apply` | Makes a change that `mutate` or `call` prepared |
+
+Only `apply` changes the account or replaces a file. Its argument is a line
+that says what would change, so an approval prompt for `apply` shows it. You can
+allow the other four without being asked; allowing the whole server also allows
+`apply`.
+
+Named results such as `r1` last until the session ends; CSV files stay. Over
+HTTP, the results and prepared changes of each client are kept apart. An unused
+stdio server stays near 11 MB, because the Google Ads SDK loads on the first
+call.
+
+## 📋 Ready-Made Tools
+
+`call` runs these by name. The [legacy server](#legacy-server) lists them as
+separate tools.
 
 ### API 25.2 workflows
 
@@ -79,9 +103,8 @@ retains every full record. Check `core_settings_complete_inline` separately from
 `full_settings_complete_inline` and do not interpret compact cores as full detail.
 
 For campaign geo type, target ROAS, status or budget changes, and PMax cloning,
-search for the workflow even while mutations are locked. Then inspect
-`get_resource_mutation_schema`, unlock, and call `mutate_ads_resources` with
-`validate_only=true`. It supports `campaign_budget_operation` and
+look up the operation with `describe`, pass it to `mutate` to have Google check
+it, then `apply` it. `mutate` supports `campaign_budget_operation` and
 `asset_group_listing_group_filter_operation` as well as asset groups, links and
 signals. To clone, read the source and build native operations with new temporary
 IDs for the group and its filter tree, preserving its assets and signals. The
@@ -137,7 +160,7 @@ transport envelope can exceed the logical-response budget.
 | `search_google_ads_fields` | Live field metadata search by raw query or multiple safe name patterns |
 | `export_google_ads_fields_csv` | Export every matching live field-metadata row and requested column |
 
-### 🔒 Session Controls
+### 🔒 Session Controls (legacy server only)
 
 | Tool | Description |
 |------|-------------|
@@ -397,8 +420,8 @@ Git spec to the reviewed commit (`git+https://github.com/jeffreywlai/google_ads_
 and reconnect the MCP process to test that revision. To refresh an unpinned
 install, use `pipx run --no-cache --spec ... run-mcp-server` for the launch;
 newer pipx also supports `--refresh`. See [pipx run cache](https://pipx.pypa.io/stable/tutorial/run-applications.html#run-cache).
-Confirm that the reconnected tool list includes `get_gaql_snapshot_page`;
-package version alone does not identify a Git commit.
+Confirm that the reconnected tool list shows the five tools; package version
+alone does not identify a Git commit.
 
 #### Option B: Gemini CLI
 
@@ -429,35 +452,17 @@ Add to your Gemini configuration:
 uv run -m ads_mcp.server
 ```
 
-#### Option D: Five-Tool Server (trial)
+#### Legacy Server
 
-The same features behind five tools instead of the full list above. It stays
-near 11 MB until its first call.
+The former default lists every ready-made tool separately and hides the ones
+that change something until `unlock_mutation_tools`. Use it as a fallback if
+something does not work through the five tools:
 
-| Tool | What it does |
+| Instead of | Use |
 |---|---|
-| `gaql` | Runs GAQL queries and, optionally, SQL over their rows |
-| `describe` | Looks up fields and request shapes, and finds a tool from a few words |
-| `call` | Runs any tool listed above by its name, or another API method |
-| `mutate` | Has Google check a change without applying it |
-| `apply` | Makes a change that `mutate` or `call` prepared |
-
-Only `apply` changes the account or replaces a file. Its argument is a line
-that says what would change, so an approval prompt for `apply` shows it. There
-is nothing to unlock. You can allow the other four without being asked.
-
-```bash
-claude mcp add --transport stdio GoogleAds \
-  --env GOOGLE_ADS_CREDENTIALS=PATH_TO_YAML \
-  -- pipx run --spec git+https://github.com/jeffreywlai/google_ads_mcp.git run-mcp-server-compact
-```
-
-In an existing setup, replace `ads_mcp.stdio` with `ads_mcp.compact`, or
-`run-mcp-server` with `run-mcp-server-compact`. Named results such as `r1` last
-until the session ends; CSV files stay. For HTTP, use
-`run-mcp-server-compact-http`, which takes the same options as
-`run-mcp-server-http` below and keeps the results and prepared changes of each
-client apart.
+| `run-mcp-server` | `run-mcp-server-legacy` |
+| `run-mcp-server-http` | `run-mcp-server-legacy-http` |
+| `ads_mcp.stdio` | `ads_mcp.legacy` |
 
 #### Hosted Auth / Transport Options
 
@@ -636,9 +641,10 @@ Once connected, just talk naturally:
 ```
 google_ads_mcp/
 ├── ads_mcp/
-│   ├── server.py              # Server entry point (Gemini / SSE)
+│   ├── server.py              # Server entry point (HTTP)
 │   ├── stdio.py               # Server entry point (Claude Code / stdio)
-│   ├── compact/               # Five-tool server for stdio and HTTP (trial)
+│   ├── legacy.py              # Fallback that lists every tool separately
+│   ├── compact/               # The five tools
 │   ├── coordinator.py         # Shared FastMCP instance + search/visibility config
 │   ├── tooling.py             # Shared tool decorators and annotations
 │   ├── utils.py               # Shared utility constants
@@ -687,10 +693,9 @@ uv run pylint ads_mcp tests      # Lint
 ### Adding a Tool
 
 1. Create or edit a file in `ads_mcp/tools/`
-2. Import `from ads_mcp.coordinator import mcp_server as mcp`
-3. Decorate with `@mcp.tool()`
-4. Register in `ads_mcp/server.py`
-5. Add tests in `tests/tools/`
+2. Decorate with one of the decorators in `ads_mcp/tooling.py`
+3. Register a new module in `ads_mcp/registry.py`
+4. Add tests in `tests/tools/`
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for full details.
 

@@ -4,12 +4,13 @@ principles:
     saved v24 queries or requests.
   - Most Google Ads tools take customer_id and optional login_customer_id.
     Focus on the other args when selecting a tool.
-  - Read/reporting and docs tools are directly visible. Call them directly
-    once you know the tool name.
-  - Use get_tool_guide(topic) only when the visible tool list and search_tools
-    still leave multiple plausible options.
+  - This guide names ready-made tools. The default server runs them through
+    call, and its describe finds one from a few words. The legacy server
+    lists them directly and searches with search_tools.
+  - Use get_tool_guide(topic) only when a search still leaves multiple
+    plausible options.
   - Prefer dedicated tools over execute_gaql when a dedicated tool exists.
-  - Use search_tools only when the right tool name is unclear.
+  - Search only when the right tool name is unclear.
   - Use execute_gaql only for custom read queries not covered by a dedicated
     tool.
   - execute_gaql bounds inline data to 32 KiB and the logical response to
@@ -114,8 +115,8 @@ principles:
     validate_only=true. Apply account changes only with an explicit false.
     apply_incentive and create_product_link_invitation have no validate-only
     API; invoking them applies the operation. Mutation calls are never retried.
-  - Search describes locked mutation tools with required_action guidance;
-    direct and call_tool execution still require unlock_mutation_tools.
+  - The default server holds every change until apply. The legacy server
+    lists mutation tools only after unlock_mutation_tools.
     Use get_resource_mutation_schema and mutate_ads_resources for native
     campaign geo/ROAS changes, budgets, asset-group clones and Demand Gen ads.
     References must follow creates; keep asset links together. Cloning does

@@ -34,7 +34,7 @@ _LOADING = threading.Lock()
 
 @functools.cache
 def _load() -> Any:
-  """Loads the Google Ads SDK and the tools, set up like the full server."""
+  """Loads the Google Ads SDK and the tools."""
   from ads_mcp import diagnostics
   from ads_mcp.compact import app
   from ads_mcp.compact import tools

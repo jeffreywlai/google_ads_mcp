@@ -69,7 +69,7 @@ def _live_mcp_config() -> dict[str, object]:
                   "--directory",
                   str(ROOT_DIR),
                   "-m",
-                  "ads_mcp.stdio",
+                  "ads_mcp.legacy",
               ],
               "env": {
                   "GOOGLE_ADS_CREDENTIALS": _credentials_path(),

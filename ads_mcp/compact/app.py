@@ -38,7 +38,7 @@ def build(get_session: Callable[[], tools.Session]) -> FastMCP:
   if diagnostics.is_enabled():
     # Records then name the ready-made tool that a call ran.
     library.SERVER.add_middleware(diagnostics.ToolDiagnostics())
-  # The full server's resources are served as they are, its tools by call.
+  # Resources are served as they are, the ready-made tools by call.
   resources = AggregateProvider([mcp_server.local_provider])
   resources.disable(components={"tool"})
   server = FastMCP(

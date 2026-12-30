@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The server for the Google Ads API MCP."""
+"""Serves the five tools over streamable HTTP."""
 
 import os
+import signal
+import sys
 from urllib.parse import urlparse
+import weakref
 
-from ads_mcp.coordinator import mcp_server
-from ads_mcp.registry import TOOL_MODULES
+from ads_mcp.compact import app as compact_app
+from ads_mcp.compact import tools
 from ads_mcp.tools import api
 from ads_mcp.diagnostics import enable_diagnostics
 from ads_mcp.scripts.generate_views import refresh_view_docs_for_startup
@@ -29,14 +32,18 @@ from fastmcp import FastMCP
 from fastmcp.server.auth.redirect_validation import DEFAULT_LOCALHOST_PATTERNS
 from fastmcp.server.auth.providers.google import GoogleProvider
 from fastmcp.server.auth.providers.google import GoogleTokenVerifier
+from fastmcp.server.dependencies import get_context
 from fastmcp.server.event_store import EventStore
 from fastmcp.server.middleware.ping import PingMiddleware
+from mcp.server.session import ServerSession
 import uvicorn
 
 dotenv.load_dotenv()
 
-
-tools = TOOL_MODULES
+# Results and unconfirmed changes belong to one client and go away with it.
+_SESSIONS: weakref.WeakKeyDictionary[ServerSession, tools.Session] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _parse_csv_env(env_var: str) -> list[str] | None:
@@ -189,9 +196,20 @@ def run(server: FastMCP) -> None:
   _serve_streamable_http_app(app)
 
 
+def _session() -> tools.Session:
+  """Returns the data of the client whose request is being answered."""
+  client = get_context().session
+  if client not in _SESSIONS:
+    _SESSIONS[client] = tools.Session()
+  return _SESSIONS[client]
+
+
 def main():
   """Initializes and runs the MCP server."""
-  run(mcp_server)
+  # Once it has shut down, uvicorn repeats the signal that stopped it. By
+  # default that would end the process before the saved results are deleted.
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+  run(compact_app.build(_session))
 
 
 if __name__ == "__main__":

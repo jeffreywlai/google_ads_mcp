@@ -1,4 +1,4 @@
-"""Tests for serving the five tools to several clients over HTTP."""
+"""Tests for how server.py serves the five tools to several clients."""
 
 # pylint: disable=protected-access
 
@@ -19,9 +19,9 @@ from google.ads.googleads.v25.services.types.google_ads_service import MutateGoo
 from google.ads.googleads.v25.services.types.google_ads_service import SearchGoogleAdsStreamResponse
 import pytest
 
+from ads_mcp import server
 from ads_mcp.compact import app
 from ads_mcp.compact import definitions
-from ads_mcp.compact import http_server
 from ads_mcp.compact import results
 from ads_mcp.tools import api
 from tests import test_http_runtime as runtime
@@ -46,7 +46,7 @@ _VERIFIER = runtime._OfflineVerifier(
 
 
 def _serve():
-  return runtime._http_runtime(_VERIFIER, app.build(http_server._session))
+  return runtime._http_runtime(_VERIFIER, app.build(server._session))
 
 
 @pytest.fixture(name="sent")
@@ -189,9 +189,9 @@ async def test_the_data_of_a_client_goes_away_with_its_session(
 
 # The real server, except that it does not check credentials with Google.
 _OFFLINE_SERVER = """
-from ads_mcp.compact import http_server
-http_server.server.api.get_ads_client = lambda: None
-http_server.main()
+from ads_mcp import server
+server.api.get_ads_client = lambda: None
+server.main()
 """
 
 
@@ -245,6 +245,6 @@ async def test_http_offers_what_stdio_does():
     ]
     view = await ask("resources/read", uri="resource://views/campaign")
     assert view["contents"][0]["text"].startswith("display_name: Campaign")
-    # The full server's tools are for call, which holds changes.
+    # Ready-made tools are for call, which holds changes.
     refused = await ask("tools/call", name="set_campaign_status", arguments={})
     assert refused["isError"]

@@ -249,7 +249,11 @@ class TestDocsToolRouting:
   def test_reporting_view_with_arg_returns_view_doc(self):
     """get_reporting_view_doc('campaign') returns campaign-specific doc."""
     fake_content = "campaign:\n  fields:\n    - campaign.id\n"
-    with mock.patch("builtins.open", mock.mock_open(read_data=fake_content)):
+    with (
+        mock.patch("builtins.open", mock.mock_open(read_data=fake_content)),
+        # Later tests must not find the fake content in the cache.
+        mock.patch.dict("ads_mcp.tools.docs._TEXT_FILE_CACHE", clear=True),
+    ):
       result = docs.get_reporting_view_doc("campaign")
     assert "campaign" in result.lower()
 

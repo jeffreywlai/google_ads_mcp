@@ -12,22 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for stdio.py."""
+"""Tests for legacy.py and the installed scripts."""
 
+import importlib
+from pathlib import Path
+import tomllib
 from unittest import mock
 
-from ads_mcp import server
-from ads_mcp import stdio
+from ads_mcp import legacy
 import httpx
+import pytest
+
+_PROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
+_SCRIPTS = tomllib.loads(_PROJECT.read_text("utf-8"))["project"]["scripts"]
 
 
-@mock.patch("ads_mcp.stdio.mcp_server")
-@mock.patch("ads_mcp.stdio.api")
-@mock.patch("ads_mcp.stdio.refresh_view_docs_for_startup")
+@mock.patch("ads_mcp.legacy.mcp_server")
+@mock.patch("ads_mcp.legacy.api")
+@mock.patch("ads_mcp.legacy.refresh_view_docs_for_startup")
 @mock.patch("builtins.print")
 def test_main(mock_print, mock_refresh_views, mock_api, mock_mcp_server):
   """Tests main function."""
-  stdio.main()
+  legacy.main()
 
   mock_refresh_views.assert_called_once_with()
   mock_api.get_ads_client.assert_called_once()
@@ -37,21 +43,15 @@ def test_main(mock_print, mock_refresh_views, mock_api, mock_mcp_server):
   )
 
 
-def test_stdio_and_server_register_same_tool_modules():
-  """Tests that stdio and streamable-http entrypoints stay in sync."""
-  assert {module.__name__ for module in stdio.tools} == {
-      module.__name__ for module in server.tools
-  }
+@pytest.mark.parametrize("target", _SCRIPTS.values(), ids=_SCRIPTS)
+def test_script_targets_are_importable_callables(target):
+  """Tests that every installed script resolves to a callable."""
+  module, _, function = target.partition(":")
+  assert callable(getattr(importlib.import_module(module), function))
 
 
-def test_script_targets_are_importable_callables():
-  """Tests that both installed script targets resolve to callables."""
-  assert callable(stdio.main)
-  assert callable(server.main)
-
-
-@mock.patch("ads_mcp.stdio.mcp_server")
-@mock.patch("ads_mcp.stdio.api")
+@mock.patch("ads_mcp.legacy.mcp_server")
+@mock.patch("ads_mcp.legacy.api")
 @mock.patch(
     "ads_mcp.scripts.generate_views.update_views_yaml",
     new_callable=mock.AsyncMock,
@@ -62,7 +62,7 @@ def test_main_continues_when_view_update_times_out(
   """A documentation timeout does not prevent the stdio server from booting."""
   mock_update_views.side_effect = httpx.TimeoutException("request timed out")
 
-  stdio.main()
+  legacy.main()
 
   mock_api.get_ads_client.assert_called_once_with()
   mock_mcp_server.run.assert_called_once_with(

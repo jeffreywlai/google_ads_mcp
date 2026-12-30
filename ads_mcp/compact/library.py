@@ -1,4 +1,4 @@
-"""The full server's tools, which call runs and describe explains by name."""
+"""The ready-made tools, which call runs and describe explains by name."""
 
 import asyncio
 from collections.abc import Coroutine
@@ -19,8 +19,8 @@ from ads_mcp.tooling import MUTATE_TAG
 
 _TOOLS = mcp_server.local_provider
 
-# The full server without its session lock. call holds whatever changes
-# something until apply, so there is nothing to unlock.
+# The ready-made tools without the legacy server's session lock. call holds
+# whatever changes something until apply, so there is nothing to unlock.
 SERVER = FastMCP(
     name="Google Ads API library",
     providers=[_TOOLS],
@@ -61,7 +61,7 @@ def _reply(name: str, call: Coroutine[Any, Any, ToolResult]) -> str:
 
 
 def run(name: str, arguments: dict[str, Any]) -> str:
-  """Runs a tool and returns what the full server would reply."""
+  """Runs a tool and returns its reply."""
   return _reply(name, SERVER.call_tool(name, arguments))
 
 
@@ -77,7 +77,7 @@ def _arguments(tool: Tool) -> str:
 
 
 def describe(tool: Tool) -> str:
-  """Shows what a client of the full server sees."""
+  """Explains a tool and its arguments."""
   lines = [f"{tool.name}, a tool for call: {tool.description}"]
   if MUTATE_TAG in tool.tags:
     lines.append("It changes something, so call holds it until apply.")
@@ -85,7 +85,7 @@ def describe(tool: Tool) -> str:
 
 
 def search(words: str) -> str:
-  """Finds tools by what they do, ranked as in the full server."""
+  """Finds tools by what they do."""
   reply = asyncio.run(mcp_server.call_tool("search_tools", {"query": words}))
   lines = ["Tools for call:"]
   for tool in reply.structured_content["result"]:
